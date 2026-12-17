@@ -1,0 +1,11 @@
+{
+	"geode": "6.1.0",
+	"gd": {
+		"ios": "2.2091"
+	},
+	"id": "ra2em.gd-color-simplifier",
+	"name": "GD Color Simplifier",
+	"version": "0.1.0",
+	"developer": "Ra2eM",
+	"description": "A scaffold for simplifying colors in selected Geometry Dash editor builds."
+}

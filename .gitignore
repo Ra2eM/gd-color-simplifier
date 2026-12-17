@@ -1,0 +1,6 @@
+build/
+build-*/
+/cmake-build-*/
+out/
+CMakeUserPresets.json
+.DS_Store

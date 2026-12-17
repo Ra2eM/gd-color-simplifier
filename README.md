@@ -1,9 +1,9 @@
 # GD Color Simplifier
 
-An iOS-focused Geode mod scaffold for Geometry Dash 2.2091. The planned mod
-will simplify colors on a selected level-editor build while preserving the
-objects' appearance. This milestone contains only the project scaffold: it does
-not add editor controls or color-changing behavior.
+An iOS-focused Geode mod for Geometry Dash 2.2091. The long-term goal is to
+simplify colors on a selected level-editor build while preserving the objects'
+appearance. The current milestone adds an editor button that reports the
+current selection; it does not change object colors or channels.
 
 ## Requirements
 
@@ -28,7 +28,7 @@ geode build --platform ios
 
 The CLI configures and builds the project through CMake. The resulting mod
 package is written under the platform build directory. Device installation and
-runtime behavior are outside the scope of this scaffold.
+on-device verification are not included in this repository.
 
 ## Project files
 
@@ -36,7 +36,20 @@ runtime behavior are outside the scope of this scaffold.
   selected by `GEODE_SDK`.
 - `mod.json` declares the Geode version, mod metadata, and supported game
   version/platform.
-- `src/main.cpp` is the minimal Geode mod entry point.
+- `src/main.cpp` adds the editor button and selection feedback.
+- `src/EditorSelection.hpp` and `src/EditorSelection.cpp` collect and validate
+  selected object references without modifying them.
+
+## API references
+
+- [Geometry Dash 2.2091 bindings](https://github.com/geode-sdk/bindings/blob/main/bindings/2.2091/GeometryDash.bro):
+  `EditorUI::init`, its single- and multi-selection fields, and
+  `LevelEditorLayer::getAllObjects`.
+- [Geode SDK 6.1.0 modify API](https://github.com/geode-sdk/Geode/blob/v6.1.0/loader/include/Geode/modify/Modify.hpp)
+  and [official minimal mod entry point](https://github.com/geode-sdk/template-mods/blob/main/minimal/src/main.cpp).
+- [Geode SDK 6.1.0 notifications](https://github.com/geode-sdk/Geode/blob/v6.1.0/loader/include/Geode/ui/Notification.hpp),
+  [CCArray](https://github.com/geode-sdk/Geode/blob/v6.1.0/loader/include/Geode/cocos/cocoa/CCArray.h),
+  and [CCMenu](https://github.com/geode-sdk/Geode/blob/v6.1.0/loader/include/Geode/cocos/menu_nodes/CCMenu.h).
 
 An iOS build cannot be verified without macOS, Xcode, the iPhoneOS SDK, and a
 Geode SDK installation configured for that build environment.

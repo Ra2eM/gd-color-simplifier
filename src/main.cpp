@@ -1,3 +1,181 @@
 #include <Geode/Geode.hpp>
+#include <Geode/modify/EditorUI.hpp>
+#include <Geode/ui/Notification.hpp>
+
+#include "EditorSelection.hpp"
+
+#include <cmath>
+#include <string>
 
 using namespace geode::prelude;
+
+namespace {
+
+void showSelectionFeedback(std::string const& message, geode::NotificationIcon icon) {
+    auto* notification = geode::Notification::create(message.c_str(), icon);
+    if (!notification) {
+        geode::log::error("Could not create editor selection notification.");
+        return;
+    }
+
+    notification->show();
+}
+
+}
+
+class $modify(ColorSimplifierEditorUI, EditorUI) {
+    bool init(LevelEditorLayer* editorLayer) {
+        if (!EditorUI::init(editorLayer)) {
+            return false;
+        }
+
+        if (!editorLayer || editorLayer != LevelEditorLayer::get()) {
+            log::error("EditorUI initialized without the active level editor layer.");
+            return true;
+        }
+
+        auto* uiToggleMenu = m_showUIMenu;
+        if (!uiToggleMenu) {
+            log::error("Could not add Simplify Colors: the editor UI toggle menu is unavailable.");
+            return true;
+        }
+
+        auto* buttonParent = uiToggleMenu->getParent();
+        if (!buttonParent) {
+            log::error("Could not add Simplify Colors: the editor UI toggle has no parent.");
+            return true;
+        }
+
+        auto* toggleButton = m_hideUIBtn;
+        if (!toggleButton || !toggleButton->getParent()) {
+            log::error("Could not add Simplify Colors: the editor UI toggle button is unavailable.");
+            return true;
+        }
+
+        auto* buttonSprite = ButtonSprite::create(
+            "Simplify Colors",
+            150,
+            0,
+            0.7f,
+            true,
+            "bigFont.fnt",
+            "GJ_button_01.png",
+            30.f
+        );
+        if (!buttonSprite) {
+            log::error("Could not create the Simplify Colors button sprite.");
+            return true;
+        }
+
+        auto* button = CCMenuItemSpriteExtra::create(
+            buttonSprite,
+            this,
+            menu_selector(ColorSimplifierEditorUI::onSimplifyColors)
+        );
+        auto* buttonMenu = CCMenu::create();
+        if (!button || !buttonMenu) {
+            log::error("Could not create the Simplify Colors editor menu.");
+            return true;
+        }
+
+        button->setID("simplify-colors-button"_spr);
+        buttonMenu->addChild(button);
+        buttonMenu->setID("simplify-colors-menu"_spr);
+
+        auto* toggleParent = toggleButton->getParent();
+        auto const toggleBounds = toggleButton->boundingBox();
+        auto const anchorPosition = buttonParent->convertToNodeSpace(
+            toggleParent->convertToWorldSpace(toggleButton->getPosition())
+        );
+        auto const anchorMin = buttonParent->convertToNodeSpace(
+            toggleParent->convertToWorldSpace(toggleBounds.origin)
+        );
+        auto const anchorMax = buttonParent->convertToNodeSpace(
+            toggleParent->convertToWorldSpace({
+                toggleBounds.origin.x + toggleBounds.size.width,
+                toggleBounds.origin.y + toggleBounds.size.height
+            })
+        );
+        auto const anchorSize = CCSize{
+            std::abs(anchorMax.x - anchorMin.x),
+            std::abs(anchorMax.y - anchorMin.y)
+        };
+        auto const buttonSize = button->getContentSize();
+        auto const parentSize = buttonParent->getContentSize();
+        constexpr float margin = 8.f;
+        constexpr float gap = 6.f;
+
+        if (anchorSize.width <= 0.f || buttonSize.width <= 0.f || buttonSize.height <= 0.f ||
+            parentSize.width <= 0.f || parentSize.height <= 0.f) {
+            log::error("Could not position Simplify Colors: editor UI dimensions are unavailable.");
+            return true;
+        }
+
+        auto const side = anchorPosition.x >= parentSize.width / 2.f ? -1.f : 1.f;
+        auto const offset = anchorSize.width / 2.f + buttonSize.width / 2.f + gap;
+        auto buttonX = anchorPosition.x + side * offset;
+        auto const minX = buttonSize.width / 2.f + margin;
+        auto const maxX = parentSize.width - minX;
+
+        if (buttonX < minX || buttonX > maxX) {
+            buttonX = anchorPosition.x - side * offset;
+        }
+
+        if (buttonX < minX || buttonX > maxX ||
+            anchorPosition.y < buttonSize.height / 2.f + margin ||
+            anchorPosition.y > parentSize.height - buttonSize.height / 2.f - margin) {
+            log::error("Could not position Simplify Colors beside the editor UI toggle.");
+            return true;
+        }
+
+        buttonMenu->setPosition({ buttonX, anchorPosition.y });
+        buttonParent->addChild(buttonMenu, uiToggleMenu->getZOrder() + 1);
+        return true;
+    }
+
+    void onSimplifyColors(CCObject*) {
+        if (!m_editorLayer || m_editorLayer != LevelEditorLayer::get()) {
+            showSelectionFeedback(
+                "Could not read the editor selection.",
+                geode::NotificationIcon::Error
+            );
+            return;
+        }
+
+        auto const selection = readEditorSelection(this, m_editorLayer);
+        if (!selection.readable) {
+            showSelectionFeedback(
+                "Could not read the editor selection.",
+                geode::NotificationIcon::Error
+            );
+            return;
+        }
+
+        if (selection.objects.empty()) {
+            if (selection.invalidReferences != 0) {
+                showSelectionFeedback(
+                    "Could not read the selected objects.",
+                    geode::NotificationIcon::Error
+                );
+                return;
+            }
+
+            showSelectionFeedback(
+                "No objects selected.",
+                geode::NotificationIcon::Warning
+            );
+            return;
+        }
+
+        auto message = "Detected " + std::to_string(selection.objects.size()) +
+            " selected object(s).";
+        auto icon = geode::NotificationIcon::Info;
+        if (selection.invalidReferences != 0) {
+            message += " Skipped " + std::to_string(selection.invalidReferences) +
+                " invalid reference(s).";
+            icon = geode::NotificationIcon::Warning;
+        }
+
+        showSelectionFeedback(message, icon);
+    }
+};

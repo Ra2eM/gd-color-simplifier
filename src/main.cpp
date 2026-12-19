@@ -3,16 +3,22 @@
 #include <Geode/ui/Notification.hpp>
 
 #include "EditorSelection.hpp"
+#include "ObjectColorInspector.hpp"
 
 #include <cmath>
 #include <string>
+#include <vector>
 
 using namespace geode::prelude;
 
 namespace {
 
-void showSelectionFeedback(std::string const& message, geode::NotificationIcon icon) {
-    auto* notification = geode::Notification::create(message.c_str(), icon);
+void showSelectionFeedback(
+    std::string const& message,
+    geode::NotificationIcon icon,
+    float duration = geode::NOTIFICATION_DEFAULT_TIME
+) {
+    auto* notification = geode::Notification::create(message.c_str(), icon, duration);
     if (!notification) {
         geode::log::error("Could not create editor selection notification.");
         return;
@@ -167,15 +173,47 @@ class $modify(ColorSimplifierEditorUI, EditorUI) {
             return;
         }
 
-        auto message = "Detected " + std::to_string(selection.objects.size()) +
-            " selected object(s).";
-        auto icon = geode::NotificationIcon::Info;
-        if (selection.invalidReferences != 0) {
-            message += " Skipped " + std::to_string(selection.invalidReferences) +
-                " invalid reference(s).";
-            icon = geode::NotificationIcon::Warning;
+        auto* editorObjects = m_editorLayer->getAllObjects();
+        if (!editorObjects) {
+            showSelectionFeedback(
+                "Could not inspect the editor objects.",
+                geode::NotificationIcon::Error
+            );
+            return;
         }
 
-        showSelectionFeedback(message, icon);
+        std::vector<GameObject const*> levelObjects;
+        levelObjects.reserve(editorObjects->count());
+        for (unsigned int index = 0; index < editorObjects->count(); ++index) {
+            levelObjects.push_back(
+                static_cast<GameObject const*>(editorObjects->objectAtIndex(index))
+            );
+        }
+
+        auto report = inspectObjectColors(selection.objects, levelObjects);
+        report.totalSelected += selection.invalidReferences;
+        report.invalidReferences += selection.invalidReferences;
+        if (!report.readable) {
+            showSelectionFeedback(
+                "Could not inspect the selected object colors.",
+                geode::NotificationIcon::Error
+            );
+            return;
+        }
+
+        auto message =
+            "Inspected " + std::to_string(report.inspected) + "/" +
+            std::to_string(report.totalSelected) + " | invalid " +
+            std::to_string(report.invalidReferences) + "\nPrimary " +
+            std::to_string(report.withPrimaryColor) + " | secondary " +
+            std::to_string(report.withSecondaryColor) + " | channels " +
+            std::to_string(report.channelDependent) + "\nHSV " +
+            std::to_string(report.hsvAdjusted) + " | special " +
+            std::to_string(report.requiresSpecialHandling) + " | unsupported " +
+            std::to_string(report.unsupported);
+        auto const icon = report.unsupported == 0 && report.invalidReferences == 0
+            ? geode::NotificationIcon::Info
+            : geode::NotificationIcon::Warning;
+        showSelectionFeedback(message, icon, geode::NOTIFICATION_LONG_TIME);
     }
 };

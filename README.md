@@ -2,8 +2,9 @@
 
 An iOS-focused Geode mod for Geometry Dash 2.2091. The long-term goal is to
 simplify colors on a selected level-editor build while preserving the objects'
-appearance. The current milestone adds an editor button that reports the
-current selection; it does not change object colors or channels.
+appearance. The editor button currently performs read-only selection and color
+configuration inspection; it does not change object colors, channels, HSV,
+opacity, triggers, or unselected objects.
 
 ## Requirements
 
@@ -36,15 +37,31 @@ on-device verification are not included in this repository.
   selected by `GEODE_SDK`.
 - `mod.json` declares the Geode version, mod metadata, and supported game
   version/platform.
-- `src/main.cpp` adds the editor button and selection feedback.
+- `src/main.cpp` adds the editor button and concise inspection feedback.
 - `src/EditorSelection.hpp` and `src/EditorSelection.cpp` collect and validate
   selected object references without modifying them.
+- `src/ObjectColorInspector.hpp` and `src/ObjectColorInspector.cpp` snapshot
+  selected objects' primary/secondary color configuration, channel IDs, HSV,
+  opacity, and related color/group triggers. Dynamic trigger channels, copied
+  colors, player-color channels, custom blending/sprites/glow, color and
+  opacity groups, gradient references, nonstandard object classes, and
+  pulse/legacy/area tint trigger targeting that cannot be resolved are
+  conservatively classified as requiring special handling; unavailable,
+  invalid, or unreadable configuration is marked unsupported.
 
 ## API references
 
 - [Geometry Dash 2.2091 bindings](https://github.com/geode-sdk/bindings/blob/main/bindings/2.2091/GeometryDash.bro):
   `EditorUI::init`, its single- and multi-selection fields, and
-  `LevelEditorLayer::getAllObjects`.
+  `LevelEditorLayer::getAllObjects`, `GameObject` color/group fields,
+  `GJSpriteColor`, and `EffectGameObject`.
+- [GameObject inline implementations](https://github.com/geode-sdk/bindings/blob/main/bindings/2.2091/inline/GameObject.cpp)
+  and [EffectGameObject inline implementations](https://github.com/geode-sdk/bindings/blob/main/bindings/2.2091/inline/EffectGameObject.cpp):
+  effective color mode defaults and legacy color-trigger channel mapping.
+  `EffectGameObject::getTargetColorIndex()` has no iOS binding, so the inspector
+  uses the same legacy-ID mapping from its verified inline implementation.
+- [Generated Geometry Dash enums and object IDs](https://github.com/geode-sdk/bindings/tree/main/bindings/include/Geode):
+  built-in color channels and the supported trigger IDs.
 - [Geode SDK 6.1.0 modify API](https://github.com/geode-sdk/Geode/blob/v6.1.0/loader/include/Geode/modify/Modify.hpp)
   and [official minimal mod entry point](https://github.com/geode-sdk/template-mods/blob/main/minimal/src/main.cpp).
 - [Geode SDK 6.1.0 notifications](https://github.com/geode-sdk/Geode/blob/v6.1.0/loader/include/Geode/ui/Notification.hpp),

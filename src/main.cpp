@@ -34,48 +34,57 @@ void showSelectionFeedback(
 }
 
 class $modify(ColorSimplifierEditorUI, EditorUI) {
+    static constexpr float kButtonMargin = 4.f;
+    static constexpr float kButtonGap = 6.f;
+
     bool init(LevelEditorLayer* editorLayer) {
         if (!EditorUI::init(editorLayer)) {
             return false;
         }
 
-        if (!editorLayer || editorLayer != LevelEditorLayer::get()) {
-            log::error("EditorUI initialized without the active level editor layer.");
+        if (!editorLayer) {
+            log::error("EditorUI initialized without a level editor layer.");
             return true;
         }
 
-        auto* uiToggleMenu = m_showUIMenu;
-        if (!uiToggleMenu) {
-            log::error("Could not add Simplify Colors: the editor UI toggle menu is unavailable.");
-            return true;
-        }
+        this->ensureSimplifyColorsButton();
+        // Re-apply positioning once the rest of the editor UI finishes laying out.
+        this->runAction(CCSequence::create(
+            CCDelayTime::create(0.f),
+            CCCallFunc::create(
+                this,
+                callfunc_selector(ColorSimplifierEditorUI::onRepositionSimplifyColorsButton)
+            ),
+            nullptr
+        ));
+        return true;
+    }
 
-        auto* buttonParent = uiToggleMenu->getParent();
-        if (!buttonParent) {
-            log::error("Could not add Simplify Colors: the editor UI toggle has no parent.");
-            return true;
-        }
+    void onRepositionSimplifyColorsButton() {
+        this->positionSimplifyColorsButton();
+    }
 
-        auto* toggleButton = m_hideUIBtn;
-        if (!toggleButton || !toggleButton->getParent()) {
-            log::error("Could not add Simplify Colors: the editor UI toggle button is unavailable.");
-            return true;
+    void ensureSimplifyColorsButton() {
+        if (this->getChildByID("simplify-colors-menu"_spr)) {
+            this->positionSimplifyColorsButton();
+            return;
         }
 
         auto* buttonSprite = ButtonSprite::create(
-            "Simplify Colors",
-            150,
+            "SIMPLIFY COLORS",
+            116,
             0,
-            0.7f,
+            0.5f,
             true,
             "bigFont.fnt",
             "GJ_button_01.png",
-            30.f
+            24.f
         );
         if (!buttonSprite) {
             log::error("Could not create the Simplify Colors button sprite.");
-            return true;
+            return;
         }
+        buttonSprite->setOpacity(255);
 
         auto* button = CCMenuItemSpriteExtra::create(
             buttonSprite,
@@ -85,62 +94,136 @@ class $modify(ColorSimplifierEditorUI, EditorUI) {
         auto* buttonMenu = CCMenu::create();
         if (!button || !buttonMenu) {
             log::error("Could not create the Simplify Colors editor menu.");
-            return true;
+            return;
         }
 
         button->setID("simplify-colors-button"_spr);
-        buttonMenu->addChild(button);
+        button->setPosition({ 0.f, 0.f });
+        button->setVisible(true);
+        button->setEnabled(true);
+
         buttonMenu->setID("simplify-colors-menu"_spr);
+        buttonMenu->setScale(1.f);
+        buttonMenu->setVisible(true);
+        buttonMenu->setEnabled(true);
+        buttonMenu->setTouchEnabled(true);
+        buttonMenu->addChild(button);
 
-        auto* toggleParent = toggleButton->getParent();
-        auto const toggleBounds = toggleButton->boundingBox();
-        auto const anchorPosition = buttonParent->convertToNodeSpace(
-            toggleParent->convertToWorldSpace(toggleButton->getPosition())
+        int zOrder = 10;
+        if (m_showUIMenu) {
+            zOrder = std::max(zOrder, m_showUIMenu->getZOrder() + 1);
+        }
+        this->addChild(buttonMenu, zOrder);
+
+        this->positionSimplifyColorsButton();
+    }
+
+    void positionSimplifyColorsButton() {
+        auto* buttonMenu = static_cast<CCMenu*>(this->getChildByID("simplify-colors-menu"_spr));
+        if (!buttonMenu) {
+            return;
+        }
+        auto* button = static_cast<CCMenuItemSpriteExtra*>(
+            buttonMenu->getChildByID("simplify-colors-button"_spr)
         );
-        auto const anchorMin = buttonParent->convertToNodeSpace(
-            toggleParent->convertToWorldSpace(toggleBounds.origin)
-        );
-        auto const anchorMax = buttonParent->convertToNodeSpace(
-            toggleParent->convertToWorldSpace({
-                toggleBounds.origin.x + toggleBounds.size.width,
-                toggleBounds.origin.y + toggleBounds.size.height
-            })
-        );
-        auto const anchorSize = CCSize{
-            std::abs(anchorMax.x - anchorMin.x),
-            std::abs(anchorMax.y - anchorMin.y)
+        if (!button) {
+            return;
+        }
+
+        auto editorSize = this->getContentSize();
+        if (editorSize.width <= 0.f || editorSize.height <= 0.f) {
+            editorSize = CCDirector::get()->getWinSize();
+        }
+        if (editorSize.width <= 0.f || editorSize.height <= 0.f) {
+            log::error("Could not position Simplify Colors: editor dimensions are unavailable.");
+            return;
+        }
+
+        auto const rawSize = button->getContentSize();
+        float const halfW = std::max(rawSize.width * std::abs(button->getScaleX()), 1.f) * 0.5f;
+        float const halfH = std::max(rawSize.height * std::abs(button->getScaleY()), 1.f) * 0.5f;
+        float const minX = halfW + kButtonMargin;
+        float const maxX = std::max(minX, editorSize.width - halfW - kButtonMargin);
+        float const minY = halfH + kButtonMargin;
+        float const maxY = std::max(minY, editorSize.height - halfH - kButtonMargin);
+
+        // Reliable fallback: top-left toolbar area clear of the left-most eye icon.
+        float buttonX = minX + 46.f;
+        float buttonY = maxY - 6.f;
+        char const* anchorSource = "fallback-top-left";
+
+        auto tryAnchorTo = [&](CCNode* anchorNode, char const* label) -> bool {
+            if (!anchorNode || !anchorNode->getParent()) {
+                return false;
+            }
+            auto* anchorParent = anchorNode->getParent();
+            auto const bounds = anchorNode->boundingBox();
+            if (bounds.size.width <= 0.f || bounds.size.height <= 0.f) {
+                return false;
+            }
+            auto const cornerMin = this->convertToNodeSpace(
+                anchorParent->convertToWorldSpace(bounds.origin)
+            );
+            auto const cornerMax = this->convertToNodeSpace(
+                anchorParent->convertToWorldSpace({
+                    bounds.origin.x + bounds.size.width,
+                    bounds.origin.y + bounds.size.height
+                })
+            );
+            float const leftEdge = std::min(cornerMin.x, cornerMax.x);
+            float const rightEdge = std::max(cornerMin.x, cornerMax.x);
+            float const centerX = (leftEdge + rightEdge) * 0.5f;
+            float const centerY = (cornerMin.y + cornerMax.y) * 0.5f;
+            if (!std::isfinite(centerX) || !std::isfinite(centerY) ||
+                !std::isfinite(leftEdge) || !std::isfinite(rightEdge)) {
+                return false;
+            }
+
+            float candidateX = (centerX <= editorSize.width * 0.5f)
+                ? (rightEdge + kButtonGap + halfW)
+                : (leftEdge - kButtonGap - halfW);
+            if (candidateX < minX || candidateX > maxX) {
+                candidateX = (centerX <= editorSize.width * 0.5f)
+                    ? (leftEdge - kButtonGap - halfW)
+                    : (rightEdge + kButtonGap + halfW);
+            }
+
+            buttonX = candidateX;
+            buttonY = centerY;
+            anchorSource = label;
+            return true;
         };
-        auto const buttonSize = button->getContentSize();
-        auto const parentSize = buttonParent->getContentSize();
-        constexpr float margin = 8.f;
-        constexpr float gap = 6.f;
 
-        if (anchorSize.width <= 0.f || buttonSize.width <= 0.f || buttonSize.height <= 0.f ||
-            parentSize.width <= 0.f || parentSize.height <= 0.f) {
-            log::error("Could not position Simplify Colors: editor UI dimensions are unavailable.");
-            return true;
+        if (!tryAnchorTo(m_hideUIBtn, "m_hideUIBtn")) {
+            tryAnchorTo(m_showUIMenu, "m_showUIMenu");
         }
 
-        auto const side = anchorPosition.x >= parentSize.width / 2.f ? -1.f : 1.f;
-        auto const offset = anchorSize.width / 2.f + buttonSize.width / 2.f + gap;
-        auto buttonX = anchorPosition.x + side * offset;
-        auto const minX = buttonSize.width / 2.f + margin;
-        auto const maxX = parentSize.width - minX;
-
-        if (buttonX < minX || buttonX > maxX) {
-            buttonX = anchorPosition.x - side * offset;
+        if (!std::isfinite(buttonX) || !std::isfinite(buttonY)) {
+            buttonX = minX + 46.f;
+            buttonY = maxY - 6.f;
+            anchorSource = "fallback-nonfinite";
         }
 
-        if (buttonX < minX || buttonX > maxX ||
-            anchorPosition.y < buttonSize.height / 2.f + margin ||
-            anchorPosition.y > parentSize.height - buttonSize.height / 2.f - margin) {
-            log::error("Could not position Simplify Colors beside the editor UI toggle.");
-            return true;
-        }
+        // Always clamp inside the visible editor bounds instead of hiding the button.
+        buttonX = std::clamp(buttonX, minX, maxX);
+        buttonY = std::clamp(buttonY, minY, maxY);
 
-        buttonMenu->setPosition({ buttonX, anchorPosition.y });
-        buttonParent->addChild(buttonMenu, uiToggleMenu->getZOrder() + 1);
-        return true;
+        buttonMenu->setPosition({ buttonX, buttonY });
+        buttonMenu->setVisible(true);
+        buttonMenu->setEnabled(true);
+        buttonMenu->setTouchEnabled(true);
+        button->setVisible(true);
+        button->setEnabled(true);
+
+        log::info(
+            "Simplify Colors button placed via {} at ({:.1f}, {:.1f}), size ({:.1f}x{:.1f}), zOrder={}.",
+            anchorSource,
+            buttonX,
+            buttonY,
+            halfW * 2.f,
+            halfH * 2.f,
+            buttonMenu->getZOrder()
+        );
     }
 
     void onSimplifyColors(CCObject*) {

@@ -193,7 +193,7 @@ class $modify(ColorSimplifierEditorUI, EditorUI) {
         }
 
         // Plan simplification and find master channel
-        auto plan = ColorSimplifierManager::planSimplification(selection.objects, levelObjects);
+        auto plan = ColorSimplifierManager::planSimplification(selection.objects, levelObjects, m_editorLayer);
         if (!plan.valid) {
             showSelectionFeedback(plan.summaryMessage, geode::NotificationIcon::Error);
             return;

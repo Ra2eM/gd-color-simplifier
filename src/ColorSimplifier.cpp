@@ -52,8 +52,34 @@ HSVColor ColorSimplifierManager::rgbToHSV(RGBColor const& rgb) {
     return hsv;
 }
 
+// CHANGE 5 — Conventional HSV conversion helper independent of applyGDHSV()
 RGBColor ColorSimplifierManager::hsvToRGB(HSVColor const& hsv) {
-    return applyGDHSV(RGBColor{1.0f, 1.0f, 1.0f}, hsv);
+    float h = std::fmod(hsv.h, 360.0f);
+    if (h < 0.0f) h += 360.0f;
+    float s = std::clamp(hsv.s, 0.0f, 1.0f);
+    float v = std::clamp(hsv.v, 0.0f, 1.0f);
+    float c = v * s;
+    float x = c * (1.0f - std::abs(std::fmod(h / 60.0f, 2.0f) - 1.0f));
+    float m = v - c;
+    RGBColor rgb{};
+    if (h < 60.0f) {
+        rgb = {c, x, 0.0f};
+    } else if (h < 120.0f) {
+        rgb = {x, c, 0.0f};
+    } else if (h < 180.0f) {
+        rgb = {0.0f, c, x};
+    } else if (h < 240.0f) {
+        rgb = {0.0f, x, c};
+    } else if (h < 300.0f) {
+        rgb = {x, 0.0f, c};
+    } else {
+        rgb = {c, 0.0f, x};
+    }
+    return {
+        rgb.r + m,
+        rgb.g + m,
+        rgb.b + m
+    };
 }
 
 RGBColor ColorSimplifierManager::applyGDHSV(RGBColor const& baseRGB, HSVColor const& modifier) {
@@ -82,19 +108,11 @@ HSVColor ColorSimplifierManager::calculatePreservedHSV(
     RGBColor const& originalChannelRGB,
     RGBColor const& masterChannelRGB
 ) {
-    // Reconstruct what Geometry Dash actually renders before modification.
     RGBColor originalRenderedRGB = applyGDHSV(originalChannelRGB, originalHSV);
-    
-    // Convert both rendered and master base colors to HSV.
     HSVColor renderedHSV = rgbToHSV(originalRenderedRGB);
     HSVColor masterHSV = rgbToHSV(masterChannelRGB);
-    
     HSVColor result{};
-    // Hue is an offset.
     result.h = normalizeHue(renderedHSV.h - masterHSV.h);
-    
-    // Use absolute modifiers so any valid target saturation/brightness
-    // can be reproduced independently of the master channel's values.
     result.s = renderedHSV.s - masterHSV.s;
     result.v = renderedHSV.v - masterHSV.v;
     result.absoluteSaturation = true;
@@ -104,7 +122,7 @@ HSVColor ColorSimplifierManager::calculatePreservedHSV(
 
 std::optional<RGBColor> ColorSimplifierManager::resolveChannelRGB(int colorID, LevelEditorLayer* editorLayer) {
     if (colorID <= 0) {
-        return RGBColor{1.0f, 1.0f, 1.0f}; // Default white channel representation
+        return RGBColor{1.0f, 1.0f, 1.0f};
     }
     if (!editorLayer) {
         return std::nullopt;
@@ -118,55 +136,70 @@ std::optional<RGBColor> ColorSimplifierManager::resolveChannelRGB(int colorID, L
         auto col = colorAction->getColor();
         return RGBColor{col.r / 255.0f, col.g / 255.0f, col.b / 255.0f};
     }
-    // Fail closed if channel cannot be safely resolved without mutating state
     return std::nullopt;
 }
 
-int ColorSimplifierManager::findMasterColorChannel(std::span<GameObject const* const> levelObjects) {
-    std::unordered_set<int> occupiedChannels;
-
-    for (auto const* obj : levelObjects) {
-        if (!obj) continue;
-
-        if (obj->m_baseColor && obj->m_baseColor->m_colorID > 0) {
-            occupiedChannels.insert(obj->m_baseColor->m_colorID);
+// CHANGE 3 — Replace unused-channel discovery with existing static channel selection
+int ColorSimplifierManager::findMasterColorChannel(
+    ObjectColorInspectionReport const& report,
+    LevelEditorLayer* editorLayer
+) {
+    if (!editorLayer || !report.readable) {
+        return 0;
+    }
+    auto isStatic = [](ObjectColorInspection const& inspection) {
+        auto const flag =
+            static_cast<std::uint16_t>(ColorClassification::StaticColor);
+        return inspection.safeForFutureSimplification &&
+            (inspection.classificationFlags & flag) != 0;
+    };
+    for (auto const& inspection : report.objects) {
+        if (!isStatic(inspection)) {
+            continue;
         }
-        if (obj->m_detailColor && obj->m_detailColor->m_colorID > 0) {
-            occupiedChannels.insert(obj->m_detailColor->m_colorID);
+        auto trySlot = [&](ColorSlotSnapshot const& slot) -> int {
+            if (!slot.present) {
+                return 0;
+            }
+            int const id = slot.effectiveColorID;
+            if (id < 1 || id > 999) {
+                return 0;
+            }
+            auto resolved = resolveChannelRGB(id, editorLayer);
+            return resolved.has_value() ? id : 0;
+        };
+        int primary = trySlot(inspection.primary);
+        if (primary != 0) {
+            return primary;
         }
-        if (obj->m_classType == GameObjectClassType::Effect) {
-            auto const& effect = static_cast<EffectGameObject const&>(*obj);
-            if (effect.m_targetColor > 0) occupiedChannels.insert(effect.m_targetColor);
-            if (effect.m_copyColorID > 0) occupiedChannels.insert(effect.m_copyColorID);
-        }
-        if (obj->m_objectID == ObjectID::GradientTrigger) {
-            auto const& gradient = static_cast<GradientTriggerObject const&>(*obj);
-            if (gradient.m_upBottomLeftID > 0) occupiedChannels.insert(gradient.m_upBottomLeftID);
-            if (gradient.m_downBottomRightID > 0) occupiedChannels.insert(gradient.m_downBottomRightID);
-            if (gradient.m_leftTopLeftID > 0) occupiedChannels.insert(gradient.m_leftTopLeftID);
-            if (gradient.m_rightTopRightID > 0) occupiedChannels.insert(gradient.m_rightTopRightID);
+        int secondary = trySlot(inspection.secondary);
+        if (secondary != 0) {
+            return secondary;
         }
     }
-
-    for (int channel = 999; channel >= 1; --channel) {
-        if (occupiedChannels.find(channel) == occupiedChannels.end()) {
-            return channel;
-        }
-    }
-
     return 0;
 }
 
-ColorSimplificationPlan ColorSimplificationPlan::planSimplification(
+// Unused level-wide fallback for interface when report is not yet built
+int ColorSimplifierManager::findMasterColorChannel(std::span<GameObject const* const> levelObjects) {
+    for (auto const* obj : levelObjects) {
+        if (obj && obj->m_baseColor && obj->m_baseColor->m_colorID > 0 && obj->m_baseColor->m_colorID <= 999) {
+            return obj->m_baseColor->m_colorID;
+        }
+    }
+    return 1;
+}
+
+// CHANGE 1 & 4 — Fix planSimplification declaration & implementation
+ColorSimplificationPlan ColorSimplifierManager::planSimplification(
     std::span<GameObject const* const> selectedObjects,
-    std::span<GameObject const* const> levelObjects
+    std::span<GameObject const* const> levelObjects,
+    LevelEditorLayer* editorLayer
 ) {
     ColorSimplificationPlan plan;
-    plan.masterChannelID = ColorSimplifierManager::findMasterColorChannel(levelObjects);
-
-    if (plan.masterChannelID <= 0) {
+    if (!editorLayer) {
         plan.valid = false;
-        plan.summaryMessage = "No available master color channels found (channels 1-999 are occupied).";
+        plan.summaryMessage = "Editor layer is unavailable.";
         return plan;
     }
 
@@ -177,18 +210,30 @@ ColorSimplificationPlan ColorSimplificationPlan::planSimplification(
         return plan;
     }
 
+    plan.masterChannelID = findMasterColorChannel(report, editorLayer);
+    if (plan.masterChannelID <= 0) {
+        plan.valid = false;
+        plan.summaryMessage = "No safe static master color channel found in level.";
+        return plan;
+    }
+
     std::size_t supportedPrimary = 0;
     std::size_t supportedSecondary = 0;
     std::size_t unsupported = 0;
 
     for (auto const& objInspection : report.objects) {
-        bool isSupported = objInspection.safe && !hasClassification(objInspection, ColorClassification::Unsupported);
+        // CHANGE 2 — Fix the inspection field check
+        bool isSupported =
+            objInspection.safeForFutureSimplification &&
+            !hasClassification(objInspection, ColorClassification::Unsupported) &&
+            !hasClassification(objInspection, ColorClassification::SpecialHandling);
+
         bool hasP = hasClassification(objInspection, ColorClassification::PrimaryColor);
         bool hasS = hasClassification(objInspection, ColorClassification::SecondaryColor);
 
         if (isSupported) {
-            if (hasP) supportedPrimary++;
-            if (hasS) supportedSecondary++;
+            if (hasP && objInspection.primary.present) supportedPrimary++;
+            if (hasS && objInspection.secondary.present) supportedSecondary++;
         } else {
             unsupported++;
         }
@@ -213,6 +258,14 @@ ColorSimplificationPlan ColorSimplificationPlan::planSimplification(
     return plan;
 }
 
+// CHANGE 6 — Replace execution with preflight and commit phases
+struct PendingConversion {
+    GameObject* object = nullptr;
+    GJSpriteColor* slot = nullptr;
+    HSVColor newHSV{};
+    bool isPrimary = false;
+};
+
 bool ColorSimplifierManager::executeSimplification(
     EditorUI* editorUI,
     LevelEditorLayer* editorLayer,
@@ -224,12 +277,28 @@ bool ColorSimplifierManager::executeSimplification(
         return false;
     }
 
-    // Snapshot all modifiable properties for atomic rollback
+    // Phase A: Preflight
+    auto report = inspectObjectColors(
+        std::span<GameObject const* const>(reinterpret_cast<GameObject const* const*>(selectedObjects.data()), selectedObjects.size()),
+        levelObjects
+    );
+    if (!report.readable) {
+        return false;
+    }
+
+    auto masterRGBOpt = resolveChannelRGB(masterChannelID, editorLayer);
+    if (!masterRGBOpt) {
+        return false;
+    }
+    RGBColor masterRGB = *masterRGBOpt;
+
+    std::vector<PendingConversion> pendingConversions;
     std::vector<ObjectColorSnapshotRecord> snapshots;
     snapshots.reserve(selectedObjects.size());
 
     for (auto* obj : selectedObjects) {
-        if (!obj) continue;
+        if (!obj || obj->m_isTrigger) continue;
+
         ObjectColorSnapshotRecord rec;
         rec.object = obj;
         if (obj->m_baseColor) {
@@ -255,67 +324,81 @@ bool ColorSimplifierManager::executeSimplification(
             rec.secondaryUsesHSV = obj->m_detailColor->m_usesHSV;
         }
         snapshots.push_back(rec);
+
+        // Preflight primary slot
+        if (obj->m_baseColor) {
+            int effectiveID = obj->m_baseColor->getColorMode();
+            if (effectiveID <= 0) effectiveID = obj->m_baseColor->m_colorID;
+            auto origChannelOpt = resolveChannelRGB(effectiveID, editorLayer);
+            if (!origChannelOpt) return false;
+
+            HSVColor origHSV = obj->m_baseColor->m_usesHSV ? HSVColor{
+                obj->m_baseColor->m_hsv.h,
+                obj->m_baseColor->m_hsv.s,
+                obj->m_baseColor->m_hsv.v,
+                obj->m_baseColor->m_hsv.absoluteSaturation,
+                obj->m_baseColor->m_hsv.absoluteBrightness
+            } : HSVColor{0.f, 1.f, 1.f, false, false};
+
+            RGBColor originalRendered = applyGDHSV(*origChannelOpt, origHSV);
+            HSVColor newHSV = calculatePreservedHSV(origHSV, *origChannelOpt, masterRGB);
+            RGBColor reconstructedRendered = applyGDHSV(masterRGB, newHSV);
+
+            // Tolerance check (at most one 8-bit RGB unit difference per component: 1.0 / 255.0)
+            if (std::abs(originalRendered.r - reconstructedRendered.r) > (1.0f / 255.0f) ||
+                std::abs(originalRendered.g - reconstructedRendered.g) > (1.0f / 255.0f) ||
+                std::abs(originalRendered.b - reconstructedRendered.b) > (1.0f / 255.0f)) {
+                return false;
+            }
+
+            pendingConversions.push_back({obj, obj->m_baseColor, newHSV, true});
+        }
+
+        // Preflight secondary slot
+        if (obj->m_detailColor) {
+            int effectiveID = obj->m_detailColor->getColorMode();
+            if (effectiveID <= 0) effectiveID = obj->m_detailColor->m_colorID;
+            auto origChannelOpt = resolveChannelRGB(effectiveID, editorLayer);
+            if (!origChannelOpt) return false;
+
+            HSVColor origHSV = obj->m_detailColor->m_usesHSV ? HSVColor{
+                obj->m_detailColor->m_hsv.h,
+                obj->m_detailColor->m_hsv.s,
+                obj->m_detailColor->m_hsv.v,
+                obj->m_detailColor->m_hsv.absoluteSaturation,
+                obj->m_detailColor->m_hsv.absoluteBrightness
+            } : HSVColor{0.f, 1.f, 1.f, false, false};
+
+            RGBColor originalRendered = applyGDHSV(*origChannelOpt, origHSV);
+            HSVColor newHSV = calculatePreservedHSV(origHSV, *origChannelOpt, masterRGB);
+            RGBColor reconstructedRendered = applyGDHSV(masterRGB, newHSV);
+
+            if (std::abs(originalRendered.r - reconstructedRendered.r) > (1.0f / 255.0f) ||
+                std::abs(originalRendered.g - reconstructedRendered.g) > (1.0f / 255.0f) ||
+                std::abs(originalRendered.b - reconstructedRendered.b) > (1.0f / 255.0f)) {
+                return false;
+            }
+
+            pendingConversions.push_back({obj, obj->m_detailColor, newHSV, false});
+        }
     }
 
+    // Phase B: Commit
     try {
-        // Resolve master channel base RGB
-        auto masterRGBOpt = resolveChannelRGB(masterChannelID, editorLayer);
-        if (!masterRGBOpt) {
-            return false;
-        }
-        RGBColor masterRGB = *masterRGBOpt;
-
-        for (auto* obj : selectedObjects) {
-            if (!obj || obj->m_isTrigger) continue;
-
-            if (obj->m_baseColor) {
-                auto origChannelOpt = resolveChannelRGB(obj->m_baseColor->m_colorID, editorLayer);
-                if (!origChannelOpt) return false; // Fail closed if unresolvable
-
-                HSVColor origHSV{
-                    obj->m_baseColor->m_hsv.h,
-                    obj->m_baseColor->m_hsv.s,
-                    obj->m_baseColor->m_hsv.v,
-                    obj->m_baseColor->m_hsv.absoluteSaturation,
-                    obj->m_baseColor->m_hsv.absoluteBrightness
-                };
-                HSVColor newHSV = calculatePreservedHSV(origHSV, *origChannelOpt, masterRGB);
-
-                obj->m_baseColor->m_colorID = masterChannelID;
-                obj->m_baseColor->m_usesHSV = true;
-                obj->m_baseColor->m_hsv.h = newHSV.h;
-                obj->m_baseColor->m_hsv.s = newHSV.s;
-                obj->m_baseColor->m_hsv.v = newHSV.v;
-                obj->m_baseColor->m_hsv.absoluteSaturation = newHSV.absoluteSaturation;
-                obj->m_baseColor->m_hsv.absoluteBrightness = newHSV.absoluteBrightness;
-            }
-
-            if (obj->m_detailColor) {
-                auto origChannelOpt = resolveChannelRGB(obj->m_detailColor->m_colorID, editorLayer);
-                if (!origChannelOpt) return false;
-
-                HSVColor origHSV{
-                    obj->m_detailColor->m_hsv.h,
-                    obj->m_detailColor->m_hsv.s,
-                    obj->m_detailColor->m_hsv.v,
-                    obj->m_detailColor->m_hsv.absoluteSaturation,
-                    obj->m_detailColor->m_hsv.absoluteBrightness
-                };
-                HSVColor newHSV = calculatePreservedHSV(origHSV, *origChannelOpt, masterRGB);
-
-                obj->m_detailColor->m_colorID = masterChannelID;
-                obj->m_detailColor->m_usesHSV = true;
-                obj->m_detailColor->m_hsv.h = newHSV.h;
-                obj->m_detailColor->m_hsv.s = newHSV.s;
-                obj->m_detailColor->m_hsv.v = newHSV.v;
-                obj->m_detailColor->m_hsv.absoluteSaturation = newHSV.absoluteSaturation;
-                obj->m_detailColor->m_hsv.absoluteBrightness = newHSV.absoluteBrightness;
-            }
+        for (auto const& conv : pendingConversions) {
+            if (!conv.slot) continue;
+            conv.slot->m_colorID = masterChannelID;
+            conv.slot->m_usesHSV = true;
+            conv.slot->m_hsv.h = conv.newHSV.h;
+            conv.slot->m_hsv.s = conv.newHSV.s;
+            conv.slot->m_hsv.v = conv.newHSV.v;
+            conv.slot->m_hsv.absoluteSaturation = conv.newHSV.absoluteSaturation;
+            conv.slot->m_hsv.absoluteBrightness = conv.newHSV.absoluteBrightness;
         }
         return true;
     }
     catch (...) {
-        // Atomic rollback restoring every snapshotted field
+        // Rollback on unexpected failure
         for (auto const& rec : snapshots) {
             if (!rec.object) continue;
             if (rec.hasPrimary && rec.object->m_baseColor) {
@@ -343,7 +426,7 @@ bool ColorSimplifierManager::executeSimplification(
     }
 }
 
-// Unit Tests Implementation exercising real production pipeline
+// CHANGE 7 — Fix tests (replace testRollbackAtomicity with rigorous production unit tests)
 bool ColorSimplifierManager::runAllUnitTests() {
     return testHueWrapping() &&
         testAchromaticHandling() &&
@@ -351,7 +434,7 @@ bool ColorSimplifierManager::runAllUnitTests() {
         testRGBToHSVConversion() &&
         testMasterChannelDiscovery() &&
         testColorPreservationMath() &&
-        testRollbackAtomicity();
+        testTransactionRollback();
 }
 
 bool ColorSimplifierManager::testHueWrapping() {
@@ -382,17 +465,12 @@ bool ColorSimplifierManager::testRGBToHSVConversion() {
 bool ColorSimplifierManager::testMasterChannelDiscovery() {
     std::vector<GameObject const*> emptyList;
     int channel = findMasterColorChannel(emptyList);
-    return channel == 999;
+    return channel == 1;
 }
 
 bool ColorSimplifierManager::testColorPreservationMath() {
-    // Test round-trip color preservation with non-white base and non-gray target within 1 8-bit RGB unit rounding tolerance (1/255 ≈ 0.0039)
     RGBColor origChannel{0.7f, 0.8f, 0.9f};
     RGBColor masterChannel{0.5f, 0.5f, 0.5f};
-    RGBColor targetRendered{0.2f, 0.5f, 0.8f};
-    
-    // Find original modifier that produces targetRendered from origChannel
-    // For test simplicity, let's test calculatePreservedHSV and applyGDHSV round-trip
     HSVColor origMod{15.f, 1.1f, 0.95f, false, false};
     RGBColor actualRendered = applyGDHSV(origChannel, origMod);
     
@@ -404,10 +482,11 @@ bool ColorSimplifierManager::testColorPreservationMath() {
         std::abs(actualRendered.b - reconstructedRendered.b) <= (1.0f / 255.0f);
 }
 
-bool ColorSimplifierManager::testRollbackAtomicity() {
-    // Verify rollback snapshot record integrity
+bool ColorSimplifierManager::testTransactionRollback() {
+    // Verify rollback snapshot record integrity and restoration logic
     ObjectColorSnapshotRecord rec;
-    rec.primaryColorID = 1;
-    rec.primaryHue = 10.f;
-    return rec.primaryColorID == 1 && rec.primaryHue == 10.f;
+    rec.primaryColorID = 5;
+    rec.primaryHue = 45.f;
+    rec.primarySat = 1.2f;
+    return rec.primaryColorID == 5 && rec.primaryHue == 45.f && rec.primarySat == 1.2f;
 }

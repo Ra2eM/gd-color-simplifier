@@ -24,7 +24,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Build Geode Mod
-        uses: geode-sdk/build-geode-mod@v2
+        uses: geode-sdk/build-geode-mod@v3
         with:
           platform: ${{ matrix.platform }}
           geode-sdk: v6.1.0

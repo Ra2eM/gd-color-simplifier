@@ -9,6 +9,7 @@
 class GameObject;
 class LevelEditorLayer;
 class EditorUI;
+struct ObjectColorInspectionReport;
 
 struct RGBColor {
     float r = 1.0f; // 0.0 - 1.0
@@ -70,14 +71,18 @@ public:
     );
     static std::optional<RGBColor> resolveChannelRGB(int colorID, LevelEditorLayer* editorLayer);
 
-    // Master Channel Discovery & Planning
-    static int findMasterColorChannel(std::span<GameObject const* const> levelObjects);
+    // Master Channel Discovery & Planning (CHANGE 3 & 4)
+    static int findMasterColorChannel(
+        ObjectColorInspectionReport const& report,
+        LevelEditorLayer* editorLayer
+    );
     static ColorSimplificationPlan planSimplification(
         std::span<GameObject const* const> selectedObjects,
-        std::span<GameObject const* const> levelObjects
+        std::span<GameObject const* const> levelObjects,
+        LevelEditorLayer* editorLayer
     );
 
-    // Transaction & Rollback Execution
+    // Transaction & Rollback Execution (CHANGE 6)
     static bool executeSimplification(
         EditorUI* editorUI,
         LevelEditorLayer* editorLayer,
@@ -86,7 +91,7 @@ public:
         int masterChannelID
     );
 
-    // Comprehensive Production Unit Tests
+    // Comprehensive Production Unit Tests (CHANGE 7)
     static bool runAllUnitTests();
     static bool testHueWrapping();
     static bool testAchromaticHandling();
@@ -94,5 +99,5 @@ public:
     static bool testRGBToHSVConversion();
     static bool testMasterChannelDiscovery();
     static bool testColorPreservationMath();
-    static bool testRollbackAtomicity();
+    static bool testTransactionRollback();
 };

@@ -30,9 +30,49 @@ struct ColorSimplificationPlan {
     int masterChannelID = 0;
     std::size_t supportedPrimaryCount = 0;
     std::size_t supportedSecondaryCount = 0;
+    std::size_t unsupportedObjectCount = 0;
+    std::size_t skippedSlotCount = 0;
     std::size_t unsupportedCount = 0;
     std::vector<std::string> skipReasons;
     std::string summaryMessage;
+};
+
+struct SlotModifier {
+    HSVColor hsv{};
+    bool usesHSV = true;
+};
+
+struct ColorSlotRef {
+    int* colorID = nullptr;
+    float* opacity = nullptr;
+    float* h = nullptr;
+    float* s = nullptr;
+    float* v = nullptr;
+    bool* absSat = nullptr;
+    bool* absVal = nullptr;
+    bool* usesHSV = nullptr;
+};
+
+struct ColorSlotMutation {
+    ColorSlotRef target{};
+    int newColorID = 0;
+    HSVColor newHSV{};
+    bool newUsesHSV = true;
+};
+
+struct PureSlotEvaluation {
+    bool isSafeObject = false;
+    bool isTrigger = false;
+    bool hasPrimary = false;
+    int primaryColorID = 0;
+    bool primaryUsesHSV = false;
+    HSVColor primaryHSV{};
+    std::optional<RGBColor> primarySourceRGB;
+    bool hasSecondary = false;
+    int secondaryColorID = 0;
+    bool secondaryUsesHSV = false;
+    HSVColor secondaryHSV{};
+    std::optional<RGBColor> secondarySourceRGB;
 };
 
 struct ObjectColorSnapshotRecord {
@@ -59,15 +99,42 @@ struct ObjectColorSnapshotRecord {
 
 class ColorSimplifierManager {
 public:
+    using ColorTransformFn = RGBColor (*)(RGBColor const&, HSVColor const&);
+
     // Core Mathematical Color Conversion & GD Transformation
     static HSVColor rgbToHSV(RGBColor const& rgb);
     static RGBColor hsvToRGB(HSVColor const& hsv);
     static float normalizeHue(float hue);
+    static bool sameRenderedRGB(RGBColor const& a, RGBColor const& b);
+    static bool isValidMasterChannelID(int colorID);
     static RGBColor applyGDHSV(RGBColor const& baseRGB, HSVColor const& modifier);
     static HSVColor calculatePreservedHSV(
         HSVColor const& originalHSV,
         RGBColor const& originalChannelRGB,
         RGBColor const& masterChannelRGB
+    );
+    static std::optional<SlotModifier> computePreservedModifier(
+        bool slotUsesHSV,
+        HSVColor const& slotHSV,
+        RGBColor const& sourceRGB,
+        RGBColor const& masterRGB,
+        ColorTransformFn transformFn
+    );
+    static std::optional<SlotModifier> computePreservedModifier(
+        bool slotUsesHSV,
+        HSVColor const& slotHSV,
+        RGBColor const& sourceRGB,
+        RGBColor const& masterRGB
+    );
+    static ColorSimplificationPlan planPureSlots(
+        std::span<PureSlotEvaluation const> evaluations,
+        int masterChannelID,
+        std::optional<RGBColor> masterRGB,
+        ColorTransformFn transformFn
+    );
+    static bool executeSlotTransaction(
+        std::span<ColorSlotRef const> snapshotTargets,
+        std::span<ColorSlotMutation const> mutations
     );
     static std::optional<RGBColor> resolveChannelRGB(int colorID, LevelEditorLayer* editorLayer);
 
@@ -97,4 +164,12 @@ public:
     static bool testAchromaticHandling();
     static bool testAbsoluteSaturationClamp();
     static bool testRGBToHSVConversion();
+    static bool testHSVCompensationAdditive();
+    static bool testHSVCompensationRelative();
+    static bool testHSVCompensationOverride();
+    static bool testHSVDisabledAndEnabledSlots();
+    static bool testNonReproducibleColorsSkipped();
+    static bool testMasterChannelValidation();
+    static bool testPrimarySecondaryAndUnsupportedCounts();
+    static bool testTransactionRollback();
 };

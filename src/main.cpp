@@ -212,7 +212,13 @@ class $modify(ColorSimplifierEditorUI, EditorUI) {
             plan.summaryMessage,
             "Cancel",
             "Confirm",
-            [this, initialObjects = selection.objects, masterChannel = plan.masterChannelID](bool confirmed) {
+            [this,
+             initialObjects = selection.objects,
+             masterChannel = plan.masterChannelID,
+             expectedPrimary = plan.supportedPrimaryCount,
+             expectedSecondary = plan.supportedSecondaryCount,
+             expectedSkippedSlots = plan.skippedSlotCount,
+             expectedUnsupportedObjects = plan.unsupportedObjectCount](bool confirmed) {
                 if (!confirmed) {
                     showSelectionFeedback("Color simplification cancelled.", geode::NotificationIcon::Info);
                     return;
@@ -259,14 +265,19 @@ class $modify(ColorSimplifierEditorUI, EditorUI) {
                     );
                 }
 
-                // 8 & 9. Re-run inspection and planning and verify master channel is still valid
+                // 8 & 9. Re-run inspection and planning and verify master channel and counts still match
                 auto currentPlan = ColorSimplifierManager::planSimplification(
                     currentSelection.objects,
                     levelObjects,
                     m_editorLayer
                 );
-                if (!currentPlan.valid || currentPlan.masterChannelID != masterChannel) {
-                    showSelectionFeedback("Error: Master channel or plan no longer valid. Aborted.", geode::NotificationIcon::Error);
+                if (!currentPlan.valid ||
+                    currentPlan.masterChannelID != masterChannel ||
+                    currentPlan.supportedPrimaryCount != expectedPrimary ||
+                    currentPlan.supportedSecondaryCount != expectedSecondary ||
+                    currentPlan.skippedSlotCount != expectedSkippedSlots ||
+                    currentPlan.unsupportedObjectCount != expectedUnsupportedObjects) {
+                    showSelectionFeedback("Error: Master channel or plan changed since preview. Aborted.", geode::NotificationIcon::Error);
                     return;
                 }
 

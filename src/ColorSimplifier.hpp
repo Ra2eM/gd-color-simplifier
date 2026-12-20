@@ -62,15 +62,16 @@ public:
     static RGBColor hsvToRGB(HSVColor const& hsv);
     static float normalizeHue(float hue);
     static HSVColor calculatePreservedHSV(HSVColor const& originalHSV, RGBColor const& baseChannelRGB, RGBColor const& targetRGB);
+    static RGBColor resolveChannelRGB(int colorID, LevelEditorLayer* editorLayer);
 
-    // Master Channel Discovery & Planning (Correct Scope: ColorSimplifierManager)
+    // Master Channel Discovery & Planning
     static int findMasterColorChannel(std::span<GameObject const* const> levelObjects);
     static ColorSimplificationPlan planSimplification(
         std::span<GameObject const* const> selectedObjects,
         std::span<GameObject const* const> levelObjects
     );
 
-    // Transaction & Rollback Execution with Editor Undo Integration
+    // Transaction & Rollback Execution
     static bool executeSimplification(
         EditorUI* editorUI,
         LevelEditorLayer* editorLayer,

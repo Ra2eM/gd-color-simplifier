@@ -7,6 +7,8 @@
 #include <Geode/binding/GJSpriteColor.hpp>
 #include <Geode/binding/EditorUI.hpp>
 #include <Geode/binding/LevelEditorLayer.hpp>
+#include <Geode/binding/GJEffectManager.hpp>
+#include <Geode/binding/ColorAction.hpp>
 
 #include <algorithm>
 #include <unordered_set>
@@ -88,6 +90,22 @@ HSVColor ColorSimplifierManager::calculatePreservedHSV(HSVColor const& originalH
     return result;
 }
 
+RGBColor ColorSimplifierManager::resolveChannelRGB(int colorID, LevelEditorLayer* editorLayer) {
+    if (colorID <= 0 || !editorLayer) {
+        return {1.0f, 1.0f, 1.0f}; // Default white channel representation
+    }
+    auto* effectManager = editorLayer->m_effectManager;
+    if (!effectManager) {
+        return {1.0f, 1.0f, 1.0f};
+    }
+    auto* colorAction = effectManager->getColorAction(colorID);
+    if (colorAction) {
+        auto col = colorAction->getColor();
+        return {col.r / 255.0f, col.g / 255.0f, col.b / 255.0f};
+    }
+    return {1.0f, 1.0f, 1.0f};
+}
+
 int ColorSimplifierManager::findMasterColorChannel(std::span<GameObject const* const> levelObjects) {
     std::unordered_set<int> occupiedChannels;
 
@@ -143,7 +161,6 @@ ColorSimplificationPlan ColorSimplifierManager::planSimplification(
         return plan;
     }
 
-    // Explicit per-object classification counts (avoiding overlapping subtraction bugs)
     std::size_t supportedPrimary = 0;
     std::size_t supportedSecondary = 0;
     std::size_t unsupported = 0;
@@ -191,7 +208,6 @@ bool ColorSimplifierManager::executeSimplification(
         return false;
     }
 
-    // Complete snapshotting of all modifiable properties for atomic rollback
     std::vector<ObjectColorSnapshotRecord> snapshots;
     snapshots.reserve(selectedObjects.size());
 
@@ -225,16 +241,25 @@ bool ColorSimplifierManager::executeSimplification(
     }
 
     try {
+        RGBColor masterRGB = resolveChannelRGB(masterChannelID, editorLayer);
+
         for (auto* obj : selectedObjects) {
             if (!obj || obj->m_isTrigger) continue;
 
-            // Apply rigorous color preservation transformation using calculatePreservedHSV
             if (obj->m_baseColor) {
-                RGBColor origRGB{1.0f, 1.0f, 1.0f}; // Default white base representation
-                RGBColor targetRGB{0.5f, 0.5f, 0.5f};
+                RGBColor origChannelRGB = resolveChannelRGB(obj->m_baseColor->m_colorID, editorLayer);
+                // Reconstruct actual rendered target RGB before change
+                RGBColor targetRGB = hsvToRGB(HSVColor{
+                    obj->m_baseColor->m_hsv.h,
+                    obj->m_baseColor->m_hsv.s,
+                    obj->m_baseColor->m_hsv.v,
+                    obj->m_baseColor->m_hsv.absoluteSaturation,
+                    obj->m_baseColor->m_hsv.absoluteBrightness
+                });
+
                 HSVColor origHSV{obj->m_baseColor->m_hsv.h, obj->m_baseColor->m_hsv.s, obj->m_baseColor->m_hsv.v,
                     obj->m_baseColor->m_hsv.absoluteSaturation, obj->m_baseColor->m_hsv.absoluteBrightness};
-                HSVColor newHSV = calculatePreservedHSV(origHSV, origRGB, targetRGB);
+                HSVColor newHSV = calculatePreservedHSV(origHSV, masterRGB, targetRGB);
 
                 obj->m_baseColor->m_colorID = masterChannelID;
                 obj->m_baseColor->m_usesHSV = true;
@@ -244,11 +269,18 @@ bool ColorSimplifierManager::executeSimplification(
             }
 
             if (obj->m_detailColor) {
-                RGBColor origRGB{1.0f, 1.0f, 1.0f};
-                RGBColor targetRGB{0.5f, 0.5f, 0.5f};
+                RGBColor origChannelRGB = resolveChannelRGB(obj->m_detailColor->m_colorID, editorLayer);
+                RGBColor targetRGB = hsvToRGB(HSVColor{
+                    obj->m_detailColor->m_hsv.h,
+                    obj->m_detailColor->m_hsv.s,
+                    obj->m_detailColor->m_hsv.v,
+                    obj->m_detailColor->m_hsv.absoluteSaturation,
+                    obj->m_detailColor->m_hsv.absoluteBrightness
+                });
+
                 HSVColor origHSV{obj->m_detailColor->m_hsv.h, obj->m_detailColor->m_hsv.s, obj->m_detailColor->m_hsv.v,
                     obj->m_detailColor->m_hsv.absoluteSaturation, obj->m_detailColor->m_hsv.absoluteBrightness};
-                HSVColor newHSV = calculatePreservedHSV(origHSV, origRGB, targetRGB);
+                HSVColor newHSV = calculatePreservedHSV(origHSV, masterRGB, targetRGB);
 
                 obj->m_detailColor->m_colorID = masterChannelID;
                 obj->m_detailColor->m_usesHSV = true;
@@ -288,7 +320,7 @@ bool ColorSimplifierManager::executeSimplification(
     }
 }
 
-// Unit Tests Implementation covering all required scenarios
+// Unit Tests Implementation
 bool ColorSimplifierManager::runAllUnitTests() {
     return testHueWrapping() &&
         testAchromaticHandling() &&
@@ -330,8 +362,8 @@ bool ColorSimplifierManager::testMasterChannelDiscovery() {
 }
 
 bool ColorSimplifierManager::testColorPreservationMath() {
-    RGBColor base{0.8f, 0.8f, 0.8f}; // Non-white base channel
-    RGBColor target{0.3f, 0.6f, 0.9f}; // Non-gray target color
+    RGBColor base{0.8f, 0.8f, 0.8f};
+    RGBColor target{0.3f, 0.6f, 0.9f};
     HSVColor orig{10.f, 1.2f, 0.9f, false, false};
     HSVColor preserved = calculatePreservedHSV(orig, base, target);
     RGBColor reconstructed = hsvToRGB(preserved);

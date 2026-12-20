@@ -7,6 +7,7 @@
 #include "ObjectColorInspector.hpp"
 #include "ColorSimplifier.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -231,8 +232,16 @@ class $modify(ColorSimplifierEditorUI, EditorUI) {
                 }
 
                 // 6 & 7. Compare selected-object sets
-                if (currentSelection.objects.size() != initialObjects.size()) {
-                    showSelectionFeedback("Error: Selection changed since preview. Aborted.", geode::NotificationIcon::Error);
+                if (!std::is_permutation(
+                        currentSelection.objects.begin(),
+                        currentSelection.objects.end(),
+                        initialObjects.begin(),
+                        initialObjects.end()
+                    )) {
+                    showSelectionFeedback(
+                        "Error: Selection changed since preview. Aborted.",
+                        geode::NotificationIcon::Error
+                    );
                     return;
                 }
 

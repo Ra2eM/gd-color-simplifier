@@ -8,5 +8,5 @@
 	"name": "GD Color Simplifier",
 	"version": "0.1.0",
 	"developer": "Ra2eM",
-	"description": "A scaffold for simplifying colors in selected Geometry Dash editor builds."
+	"description": "Safely consolidates compatible static color channels in selected Geometry Dash editor objects while preserving their existing color properties."
 }

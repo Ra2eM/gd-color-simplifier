@@ -97,7 +97,4 @@ public:
     static bool testAchromaticHandling();
     static bool testAbsoluteSaturationClamp();
     static bool testRGBToHSVConversion();
-    static bool testMasterChannelDiscovery();
-    static bool testColorPreservationMath();
-    static bool testTransactionRollback();
 };

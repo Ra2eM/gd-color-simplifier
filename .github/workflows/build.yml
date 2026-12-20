@@ -1,36 +1,40 @@
-name: Build Geode Mod
-
+name: Build GD Color Simplifier
 on:
   push:
-    branches: [ main, feature/*, fix/* ]
+    branches:
+      - main
+      - feature/**
+      - fix/**
   pull_request:
-    branches: [ main ]
-
+    branches:
+      - main
+  workflow_dispatch:
 jobs:
   build:
+    name: Build ${{ matrix.name }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: ios
-            os: macos-latest
-          - platform: win
+          - name: Windows x64
             os: windows-latest
-
+            target: Win64
+          - name: iOS arm64
+            os: macos-latest
+            target: iOS
     runs-on: ${{ matrix.os }}
-
     steps:
-      - name: Checkout Repository
+      - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Build Geode Mod
-        uses: geode-sdk/build-geode-mod@v3
+      - name: Build Geode mod
+        id: build
+        uses: geode-sdk/build-geode-mod@main
         with:
-          platform: ${{ matrix.platform }}
-          geode-sdk: v6.1.0
-
-      - name: Upload Artifact
+          sdk: given
+          target: ${{ matrix.target }}
+      - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: geode-mod-${{ matrix.platform }}
-          path: build/**/*.geode
+          name: gd-color-simplifier-${{ matrix.target }}
+          path: ${{ steps.build.outputs.build-output }}
+          if-no-files-found: error

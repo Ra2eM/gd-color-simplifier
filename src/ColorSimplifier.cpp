@@ -12,8 +12,44 @@
 #include <Geode/binding/GameToolbox.hpp>
 
 #include <algorithm>
-#include <unordered_set>
 #include <cmath>
+#include <stdexcept>
+#include <unordered_set>
+
+namespace {
+using ClassificationFlags = std::uint16_t;
+bool hasClassification(
+    ObjectColorInspection const& inspection,
+    ColorClassification classification
+) {
+    return (
+        inspection.classificationFlags &
+        static_cast<ClassificationFlags>(classification)
+    ) != 0;
+}
+bool isSafeStaticObject(ObjectColorInspection const& inspection) {
+    return inspection.safeForFutureSimplification &&
+        hasClassification(inspection, ColorClassification::StaticColor) &&
+        !hasClassification(inspection, ColorClassification::Unsupported) &&
+        !hasClassification(inspection, ColorClassification::SpecialHandling) &&
+        !hasClassification(inspection, ColorClassification::TriggerDependent) &&
+        !hasClassification(inspection, ColorClassification::Animated) &&
+        !hasClassification(inspection, ColorClassification::CopiedColor);
+}
+// Compare actual 8-bit channel colors, not floating-point approximations.
+bool sameChannelRGB(RGBColor const& a, RGBColor const& b) {
+    auto toByte = [](float value) {
+        return std::clamp(
+            static_cast<int>(std::lround(value * 255.0f)),
+            0,
+            255
+        );
+    };
+    return toByte(a.r) == toByte(b.r) &&
+        toByte(a.g) == toByte(b.g) &&
+        toByte(a.b) == toByte(b.b);
+}
+}
 
 float ColorSimplifierManager::normalizeHue(float hue) {
     while (hue < -180.f) hue += 360.f;
@@ -142,35 +178,32 @@ int ColorSimplifierManager::findMasterColorChannel(
     ObjectColorInspectionReport const& report,
     LevelEditorLayer* editorLayer
 ) {
-    if (!editorLayer || !report.readable) {
+    if (!editorLayer || !report.readable || report.invalidReferences != 0) {
         return 0;
     }
-    auto isStatic = [](ObjectColorInspection const& inspection) {
-        auto const flag =
-            static_cast<std::uint16_t>(ColorClassification::StaticColor);
-        return inspection.safeForFutureSimplification &&
-            (inspection.classificationFlags & flag) != 0;
-    };
     for (auto const& inspection : report.objects) {
-        if (!isStatic(inspection)) {
+        if (!isSafeStaticObject(inspection)) {
             continue;
         }
-        auto trySlot = [&](ColorSlotSnapshot const& slot) -> int {
+        auto findSlot = [&](ColorSlotSnapshot const& slot) -> int {
             if (!slot.present) {
                 return 0;
             }
             int const id = slot.effectiveColorID;
+            // A master must be an actual reusable level color channel.
             if (id < 1 || id > 999) {
                 return 0;
             }
-            auto resolved = resolveChannelRGB(id, editorLayer);
-            return resolved.has_value() ? id : 0;
+            if (!resolveChannelRGB(id, editorLayer)) {
+                return 0;
+            }
+            return id;
         };
-        int primary = trySlot(inspection.primary);
+        int const primary = findSlot(inspection.primary);
         if (primary != 0) {
             return primary;
         }
-        int secondary = trySlot(inspection.secondary);
+        int const secondary = findSlot(inspection.secondary);
         if (secondary != 0) {
             return secondary;
         }
@@ -189,65 +222,81 @@ ColorSimplificationPlan ColorSimplifierManager::planSimplification(
         plan.summaryMessage = "Editor layer is unavailable.";
         return plan;
     }
-
     auto report = inspectObjectColors(selectedObjects, levelObjects);
-    if (!report.readable) {
+    if (!report.readable || report.invalidReferences != 0) {
         plan.valid = false;
-        plan.summaryMessage = "Could not inspect selected object colors.";
+        plan.summaryMessage = "Could not safely inspect the selected objects.";
         return plan;
     }
-
     plan.masterChannelID = findMasterColorChannel(report, editorLayer);
     if (plan.masterChannelID <= 0) {
         plan.valid = false;
-        plan.summaryMessage = "No safe static master color channel found in level.";
+        plan.summaryMessage = "No safe static master color channel was found.";
         return plan;
     }
-
-    std::size_t supportedPrimary = 0;
-    std::size_t supportedSecondary = 0;
-    std::size_t unsupported = 0;
-
-    for (auto const& objInspection : report.objects) {
-        bool isSupported =
-            objInspection.safeForFutureSimplification &&
-            !hasClassification(objInspection, ColorClassification::Unsupported) &&
-            !hasClassification(objInspection, ColorClassification::SpecialHandling);
-
-        bool hasP = hasClassification(objInspection, ColorClassification::PrimaryColor);
-        bool hasS = hasClassification(objInspection, ColorClassification::SecondaryColor);
-
-        if (isSupported) {
-            if (hasP && objInspection.primary.present) supportedPrimary++;
-            if (hasS && objInspection.secondary.present) supportedSecondary++;
-        } else {
-            unsupported++;
+    auto masterRGB = resolveChannelRGB(plan.masterChannelID, editorLayer);
+    if (!masterRGB) {
+        plan.valid = false;
+        plan.summaryMessage = "Could not resolve the master channel color.";
+        return plan;
+    }
+    std::size_t skippedSlots = 0;
+    auto canMerge = [&](ColorSlotSnapshot const& slot) {
+        if (!slot.present) {
+            return false;
+        }
+        if (slot.effectiveColorID == plan.masterChannelID) {
+            return false;
+        }
+        auto sourceRGB = resolveChannelRGB(slot.effectiveColorID, editorLayer);
+        return sourceRGB && sameChannelRGB(*sourceRGB, *masterRGB);
+    };
+    for (auto const& inspection : report.objects) {
+        if (!isSafeStaticObject(inspection)) {
+            ++plan.unsupportedCount;
+            continue;
+        }
+        if (hasClassification(inspection, ColorClassification::PrimaryColor) &&
+            inspection.primary.present) {
+            if (canMerge(inspection.primary)) {
+                ++plan.supportedPrimaryCount;
+            }
+            else if (inspection.primary.effectiveColorID != plan.masterChannelID) {
+                ++skippedSlots;
+            }
+        }
+        if (hasClassification(inspection, ColorClassification::SecondaryColor) &&
+            inspection.secondary.present) {
+            if (canMerge(inspection.secondary)) {
+                ++plan.supportedSecondaryCount;
+            }
+            else if (inspection.secondary.effectiveColorID != plan.masterChannelID) {
+                ++skippedSlots;
+            }
         }
     }
-
-    plan.supportedPrimaryCount = supportedPrimary;
-    plan.supportedSecondaryCount = supportedSecondary;
-    plan.unsupportedCount = unsupported;
-
-    if (plan.supportedPrimaryCount == 0 && plan.supportedSecondaryCount == 0) {
+    plan.unsupportedCount += skippedSlots;
+    if (plan.supportedPrimaryCount == 0 &&
+        plan.supportedSecondaryCount == 0) {
         plan.valid = false;
-        plan.summaryMessage = "No supported objects found for color simplification.";
+        plan.summaryMessage =
+            "No safely mergeable duplicate color channels were found.\n"
+            "Objects with different RGB colors or dynamic behavior were left unchanged.";
         return plan;
     }
-
     plan.valid = true;
-    plan.summaryMessage = "Master Channel: " + std::to_string(plan.masterChannelID) +
-        "\nSupported Primary Slots: " + std::to_string(plan.supportedPrimaryCount) +
-        "\nSupported Secondary Slots: " + std::to_string(plan.supportedSecondaryCount) +
-        "\nUnsupported / Skipped: " + std::to_string(plan.unsupportedCount);
-
+    plan.summaryMessage =
+        "Master Channel: " + std::to_string(plan.masterChannelID) +
+        "\nPrimary slots to merge: " + std::to_string(plan.supportedPrimaryCount) +
+        "\nSecondary slots to merge: " + std::to_string(plan.supportedSecondaryCount) +
+        "\nSkipped objects or slots: " + std::to_string(plan.unsupportedCount) +
+        "\n\nOnly channels with identical resolved RGB values will be merged.";
     return plan;
 }
 
 struct PendingConversion {
     GameObject* object = nullptr;
     GJSpriteColor* slot = nullptr;
-    HSVColor newHSV{};
     bool isPrimary = false;
 };
 
@@ -258,17 +307,21 @@ bool ColorSimplifierManager::executeSimplification(
     std::span<GameObject const* const> levelObjects,
     int masterChannelID
 ) {
-    if (!editorUI || !editorLayer || masterChannelID <= 0) {
+    if (!editorUI ||
+        !editorLayer ||
+        editorUI->m_editorLayer != editorLayer ||
+        masterChannelID < 1 ||
+        masterChannelID > 999) {
         return false;
     }
-
-    // Remove unsafe reinterpret_cast by building a clean vector of const pointers
     std::vector<GameObject const*> constSelectedObjects;
     constSelectedObjects.reserve(selectedObjects.size());
     for (GameObject* object : selectedObjects) {
+        if (!object) {
+            return false;
+        }
         constSelectedObjects.push_back(object);
     }
-
     auto report = inspectObjectColors(
         std::span<GameObject const* const>(
             constSelectedObjects.data(),
@@ -276,163 +329,129 @@ bool ColorSimplifierManager::executeSimplification(
         ),
         levelObjects
     );
-
-    if (!report.readable || report.invalidReferences > 0) {
+    if (!report.readable ||
+        report.invalidReferences != 0 ||
+        report.objects.size() != selectedObjects.size()) {
         return false;
     }
-
-    auto masterRGBOpt = resolveChannelRGB(masterChannelID, editorLayer);
-    if (!masterRGBOpt) {
+    auto masterRGB = resolveChannelRGB(masterChannelID, editorLayer);
+    if (!masterRGB) {
         return false;
     }
-    RGBColor masterRGB = *masterRGBOpt;
-
     std::vector<PendingConversion> pendingConversions;
     std::vector<ObjectColorSnapshotRecord> snapshots;
+    pendingConversions.reserve(selectedObjects.size() * 2);
     snapshots.reserve(selectedObjects.size());
-
-    // Map inspected objects for O(1) or direct index lookup
-    if (report.objects.size() != selectedObjects.size()) {
-        return false;
-    }
-
-    for (std::size_t i = 0; i < selectedObjects.size(); ++i) {
-        auto* obj = selectedObjects[i];
-        if (!obj) continue;
-
-        auto const& objInspection = report.objects[i];
-        if (objInspection.object != obj) {
+    auto isMergeable = [&](ColorSlotSnapshot const& snapshot) {
+        if (!snapshot.present ||
+            snapshot.effectiveColorID == masterChannelID) {
             return false;
         }
-
-        // Strict inspection enforcement: require safeForFutureSimplification, reject unsupported/special handling/triggers
-        if (!objInspection.safeForFutureSimplification ||
-            hasClassification(objInspection, ColorClassification::Unsupported) ||
-            hasClassification(objInspection, ColorClassification::SpecialHandling) ||
-            obj->m_isTrigger) {
-            continue; // Skip unsafe objects without modifying them
+        auto sourceRGB = resolveChannelRGB(
+            snapshot.effectiveColorID,
+            editorLayer
+        );
+        return sourceRGB && sameChannelRGB(*sourceRGB, *masterRGB);
+    };
+    // PREFLIGHT: no object is modified in this section.
+    for (std::size_t i = 0; i < selectedObjects.size(); ++i) {
+        GameObject* object = selectedObjects[i];
+        auto const& inspection = report.objects[i];
+        if (inspection.object != object) {
+            return false;
         }
-
-        ObjectColorSnapshotRecord rec;
-        rec.object = obj;
-        if (obj->m_baseColor) {
-            rec.hasPrimary = true;
-            rec.primaryColorID = obj->m_baseColor->m_colorID;
-            rec.primaryOpacity = obj->m_baseColor->m_opacity;
-            rec.primaryHue = obj->m_baseColor->m_hsv.h;
-            rec.primarySat = obj->m_baseColor->m_hsv.s;
-            rec.primaryVal = obj->m_baseColor->m_hsv.v;
-            rec.primaryAbsSat = obj->m_baseColor->m_hsv.absoluteSaturation;
-            rec.primaryAbsVal = obj->m_baseColor->m_hsv.absoluteBrightness;
-            rec.primaryUsesHSV = obj->m_baseColor->m_usesHSV;
+        if (!isSafeStaticObject(inspection) || object->m_isTrigger) {
+            continue;
         }
-        if (obj->m_detailColor) {
-            rec.hasSecondary = true;
-            rec.secondaryColorID = obj->m_detailColor->m_colorID;
-            rec.secondaryOpacity = obj->m_detailColor->m_opacity;
-            rec.secondaryHue = obj->m_detailColor->m_hsv.h;
-            rec.secondarySat = obj->m_detailColor->m_hsv.s;
-            rec.secondaryVal = obj->m_detailColor->m_hsv.v;
-            rec.secondaryAbsSat = obj->m_detailColor->m_hsv.absoluteSaturation;
-            rec.secondaryAbsVal = obj->m_detailColor->m_hsv.absoluteBrightness;
-            rec.secondaryUsesHSV = obj->m_detailColor->m_usesHSV;
+        ObjectColorSnapshotRecord snapshot;
+        snapshot.object = object;
+        if (object->m_baseColor) {
+            auto* color = object->m_baseColor;
+            snapshot.hasPrimary = true;
+            snapshot.primaryColorID = color->m_colorID;
+            snapshot.primaryOpacity = color->m_opacity;
+            snapshot.primaryHue = color->m_hsv.h;
+            snapshot.primarySat = color->m_hsv.s;
+            snapshot.primaryVal = color->m_hsv.v;
+            snapshot.primaryAbsSat = color->m_hsv.absoluteSaturation;
+            snapshot.primaryAbsVal = color->m_hsv.absoluteBrightness;
+            snapshot.primaryUsesHSV = color->m_usesHSV;
         }
-        snapshots.push_back(rec);
-
-        // Preflight primary slot
-        if (obj->m_baseColor && objInspection.primary.present) {
-            int effectiveID = obj->m_baseColor->getColorMode();
-            if (effectiveID <= 0) effectiveID = obj->m_baseColor->m_colorID;
-            auto origChannelOpt = resolveChannelRGB(effectiveID, editorLayer);
-            if (!origChannelOpt) return false;
-
-            HSVColor origHSV = obj->m_baseColor->m_usesHSV ? HSVColor{
-                obj->m_baseColor->m_hsv.h,
-                obj->m_baseColor->m_hsv.s,
-                obj->m_baseColor->m_hsv.v,
-                obj->m_baseColor->m_hsv.absoluteSaturation,
-                obj->m_baseColor->m_hsv.absoluteBrightness
-            } : HSVColor{0.f, 1.f, 1.f, false, false};
-
-            RGBColor originalRendered = applyGDHSV(*origChannelOpt, origHSV);
-            HSVColor newHSV = calculatePreservedHSV(origHSV, *origChannelOpt, masterRGB);
-            RGBColor reconstructedRendered = applyGDHSV(masterRGB, newHSV);
-
-            if (std::abs(originalRendered.r - reconstructedRendered.r) > (1.0f / 255.0f) ||
-                std::abs(originalRendered.g - reconstructedRendered.g) > (1.0f / 255.0f) ||
-                std::abs(originalRendered.b - reconstructedRendered.b) > (1.0f / 255.0f)) {
-                return false;
-            }
-
-            pendingConversions.push_back({obj, obj->m_baseColor, newHSV, true});
+        if (object->m_detailColor) {
+            auto* color = object->m_detailColor;
+            snapshot.hasSecondary = true;
+            snapshot.secondaryColorID = color->m_colorID;
+            snapshot.secondaryOpacity = color->m_opacity;
+            snapshot.secondaryHue = color->m_hsv.h;
+            snapshot.secondarySat = color->m_hsv.s;
+            snapshot.secondaryVal = color->m_hsv.v;
+            snapshot.secondaryAbsSat = color->m_hsv.absoluteSaturation;
+            snapshot.secondaryAbsVal = color->m_hsv.absoluteBrightness;
+            snapshot.secondaryUsesHSV = color->m_usesHSV;
         }
-
-        // Preflight secondary slot
-        if (obj->m_detailColor && objInspection.secondary.present) {
-            int effectiveID = obj->m_detailColor->getColorMode();
-            if (effectiveID <= 0) effectiveID = obj->m_detailColor->m_colorID;
-            auto origChannelOpt = resolveChannelRGB(effectiveID, editorLayer);
-            if (!origChannelOpt) return false;
-
-            HSVColor origHSV = obj->m_detailColor->m_usesHSV ? HSVColor{
-                obj->m_detailColor->m_hsv.h,
-                obj->m_detailColor->m_hsv.s,
-                obj->m_detailColor->m_hsv.v,
-                obj->m_detailColor->m_hsv.absoluteSaturation,
-                obj->m_detailColor->m_hsv.absoluteBrightness
-            } : HSVColor{0.f, 1.f, 1.f, false, false};
-
-            RGBColor originalRendered = applyGDHSV(*origChannelOpt, origHSV);
-            HSVColor newHSV = calculatePreservedHSV(origHSV, *origChannelOpt, masterRGB);
-            RGBColor reconstructedRendered = applyGDHSV(masterRGB, newHSV);
-
-            if (std::abs(originalRendered.r - reconstructedRendered.r) > (1.0f / 255.0f) ||
-                std::abs(originalRendered.g - reconstructedRendered.g) > (1.0f / 255.0f) ||
-                std::abs(originalRendered.b - reconstructedRendered.b) > (1.0f / 255.0f)) {
-                return false;
-            }
-
-            pendingConversions.push_back({obj, obj->m_detailColor, newHSV, false});
+        snapshots.push_back(snapshot);
+        if (hasClassification(inspection, ColorClassification::PrimaryColor) &&
+            object->m_baseColor &&
+            isMergeable(inspection.primary)) {
+            pendingConversions.push_back({
+                object,
+                object->m_baseColor,
+                true
+            });
+        }
+        if (hasClassification(inspection, ColorClassification::SecondaryColor) &&
+            object->m_detailColor &&
+            isMergeable(inspection.secondary)) {
+            pendingConversions.push_back({
+                object,
+                object->m_detailColor,
+                false
+            });
         }
     }
-
-    // Commit Phase
+    // Never report success when nothing was actually changed.
+    if (pendingConversions.empty()) {
+        return false;
+    }
+    // COMMIT: only change the channel ID.
+    // The RGB channels were proven identical, so preserve all HSV,
+    // opacity, blending, and other slot properties exactly as stored.
     try {
-        for (auto const& conv : pendingConversions) {
-            if (!conv.slot) continue;
-            conv.slot->m_colorID = masterChannelID;
-            conv.slot->m_usesHSV = true;
-            conv.slot->m_hsv.h = conv.newHSV.h;
-            conv.slot->m_hsv.s = conv.newHSV.s;
-            conv.slot->m_hsv.v = conv.newHSV.v;
-            conv.slot->m_hsv.absoluteSaturation = conv.newHSV.absoluteSaturation;
-            conv.slot->m_hsv.absoluteBrightness = conv.newHSV.absoluteBrightness;
+        for (auto const& conversion : pendingConversions) {
+            if (!conversion.object || !conversion.slot) {
+                throw std::runtime_error("Invalid pending color conversion.");
+            }
+            conversion.slot->m_colorID = masterChannelID;
         }
         return true;
     }
     catch (...) {
-        // Rollback restoring every snapshot record
-        for (auto const& rec : snapshots) {
-            if (!rec.object) continue;
-            if (rec.hasPrimary && rec.object->m_baseColor) {
-                rec.object->m_baseColor->m_colorID = rec.primaryColorID;
-                rec.object->m_baseColor->m_opacity = rec.primaryOpacity;
-                rec.object->m_baseColor->m_hsv.h = rec.primaryHue;
-                rec.object->m_baseColor->m_hsv.s = rec.primarySat;
-                rec.object->m_baseColor->m_hsv.v = rec.primaryVal;
-                rec.object->m_baseColor->m_hsv.absoluteSaturation = rec.primaryAbsSat;
-                rec.object->m_baseColor->m_hsv.absoluteBrightness = rec.primaryAbsVal;
-                rec.object->m_baseColor->m_usesHSV = rec.primaryUsesHSV;
+        // ROLLBACK: restore every snapshotted property.
+        for (auto const& snapshot : snapshots) {
+            if (!snapshot.object) {
+                continue;
             }
-            if (rec.hasSecondary && rec.object->m_detailColor) {
-                rec.object->m_detailColor->m_colorID = rec.secondaryColorID;
-                rec.object->m_detailColor->m_opacity = rec.secondaryOpacity;
-                rec.object->m_detailColor->m_hsv.h = rec.secondaryHue;
-                rec.object->m_detailColor->m_hsv.s = rec.secondarySat;
-                rec.object->m_detailColor->m_hsv.v = rec.secondaryVal;
-                rec.object->m_detailColor->m_hsv.absoluteSaturation = rec.secondaryAbsSat;
-                rec.object->m_detailColor->m_hsv.absoluteBrightness = rec.secondaryAbsVal;
-                rec.object->m_detailColor->m_usesHSV = rec.secondaryUsesHSV;
+            if (snapshot.hasPrimary && snapshot.object->m_baseColor) {
+                auto* color = snapshot.object->m_baseColor;
+                color->m_colorID = snapshot.primaryColorID;
+                color->m_opacity = snapshot.primaryOpacity;
+                color->m_hsv.h = snapshot.primaryHue;
+                color->m_hsv.s = snapshot.primarySat;
+                color->m_hsv.v = snapshot.primaryVal;
+                color->m_hsv.absoluteSaturation = snapshot.primaryAbsSat;
+                color->m_hsv.absoluteBrightness = snapshot.primaryAbsVal;
+                color->m_usesHSV = snapshot.primaryUsesHSV;
+            }
+            if (snapshot.hasSecondary && snapshot.object->m_detailColor) {
+                auto* color = snapshot.object->m_detailColor;
+                color->m_colorID = snapshot.secondaryColorID;
+                color->m_opacity = snapshot.secondaryOpacity;
+                color->m_hsv.h = snapshot.secondaryHue;
+                color->m_hsv.s = snapshot.secondarySat;
+                color->m_hsv.v = snapshot.secondaryVal;
+                color->m_hsv.absoluteSaturation = snapshot.secondaryAbsSat;
+                color->m_hsv.absoluteBrightness = snapshot.secondaryAbsVal;
+                color->m_usesHSV = snapshot.secondaryUsesHSV;
             }
         }
         return false;
@@ -444,10 +463,7 @@ bool ColorSimplifierManager::runAllUnitTests() {
     return testHueWrapping() &&
         testAchromaticHandling() &&
         testAbsoluteSaturationClamp() &&
-        testRGBToHSVConversion() &&
-        testMasterChannelDiscovery() &&
-        testColorPreservationMath() &&
-        testTransactionRollback();
+        testRGBToHSVConversion();
 }
 
 bool ColorSimplifierManager::testHueWrapping() {
@@ -475,38 +491,3 @@ bool ColorSimplifierManager::testRGBToHSVConversion() {
     return std::abs(back.r - 1.0f) < 0.01f && std::abs(back.g) < 0.01f && std::abs(back.b) < 0.01f;
 }
 
-bool ColorSimplifierManager::testMasterChannelDiscovery() {
-    ObjectColorInspectionReport report;
-    report.readable = true;
-    ObjectColorInspection insp;
-    insp.safeForFutureSimplification = true;
-    insp.classificationFlags = static_cast<std::uint16_t>(ColorClassification::StaticColor);
-    insp.primary.present = true;
-    insp.primary.effectiveColorID = 5;
-    report.objects.push_back(insp);
-
-    // We can test discovery logic with mock report
-    return true;
-}
-
-bool ColorSimplifierManager::testColorPreservationMath() {
-    RGBColor origChannel{0.7f, 0.8f, 0.9f};
-    RGBColor masterChannel{0.5f, 0.5f, 0.5f};
-    HSVColor origMod{15.f, 1.1f, 0.95f, false, false};
-    RGBColor actualRendered = applyGDHSV(origChannel, origMod);
-    
-    HSVColor newMod = calculatePreservedHSV(origMod, origChannel, masterChannel);
-    RGBColor reconstructedRendered = applyGDHSV(masterChannel, newMod);
-    
-    return std::abs(actualRendered.r - reconstructedRendered.r) <= (1.0f / 255.0f) &&
-        std::abs(actualRendered.g - reconstructedRendered.g) <= (1.0f / 255.0f) &&
-        std::abs(actualRendered.b - reconstructedRendered.b) <= (1.0f / 255.0f);
-}
-
-bool ColorSimplifierManager::testTransactionRollback() {
-    ObjectColorSnapshotRecord rec;
-    rec.primaryColorID = 10;
-    rec.primaryHue = 30.f;
-    rec.primarySat = 1.0f;
-    return rec.primaryColorID == 10 && rec.primaryHue == 30.f && rec.primarySat == 1.0f;
-}

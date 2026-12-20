@@ -193,16 +193,14 @@ class $modify(ColorSimplifierEditorUI, EditorUI) {
         }
 
         // Plan simplification and find master channel
-        auto plan = ColorSimplificationPlan::planSimplification(selection.objects, levelObjects);
+        auto plan = ColorSimplifierManager::planSimplification(selection.objects, levelObjects);
         if (!plan.valid) {
             showSelectionFeedback(plan.summaryMessage, geode::NotificationIcon::Error);
             return;
         }
 
         // Run unit tests quietly
-        bool const testsPassed = ColorSimplifierManager::testHueWrapping() &&
-            ColorSimplifierManager::testAbsoluteSaturationClamp() &&
-            ColorSimplifierManager::testMasterChannelDiscovery();
+        bool const testsPassed = ColorSimplifierManager::runAllUnitTests();
         if (!testsPassed) {
             log::warn("Color simplifier internal unit tests reported warnings.");
         }

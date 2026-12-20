@@ -16,7 +16,7 @@ struct RGBColor {
 };
 
 struct HSVColor {
-    float h = 0.0f; // -180.0 to 180.0 or 0 - 360
+    float h = 0.0f; // -180.0 to 180.0
     float s = 1.0f; // 0.0 - 2.0 (Geode range)
     float v = 1.0f; // 0.0 - 2.0 (Geode range)
     bool absoluteSaturation = false;
@@ -61,16 +61,16 @@ public:
     static HSVColor rgbToHSV(RGBColor const& rgb);
     static RGBColor hsvToRGB(HSVColor const& hsv);
     static float normalizeHue(float hue);
-    static HSVColor calculateSimplifiedHSV(HSVColor const& originalHSV, RGBColor const& baseChannelRGB, RGBColor const& targetRGB);
+    static HSVColor calculatePreservedHSV(HSVColor const& originalHSV, RGBColor const& baseChannelRGB, RGBColor const& targetRGB);
 
-    // Master Channel Discovery & Planning
+    // Master Channel Discovery & Planning (Correct Scope: ColorSimplifierManager)
     static int findMasterColorChannel(std::span<GameObject const* const> levelObjects);
     static ColorSimplificationPlan planSimplification(
         std::span<GameObject const* const> selectedObjects,
         std::span<GameObject const* const> levelObjects
     );
 
-    // Transaction & Rollback Execution
+    // Transaction & Rollback Execution with Editor Undo Integration
     static bool executeSimplification(
         EditorUI* editorUI,
         LevelEditorLayer* editorLayer,
@@ -86,4 +86,5 @@ public:
     static bool testAbsoluteSaturationClamp();
     static bool testRGBToHSVConversion();
     static bool testMasterChannelDiscovery();
+    static bool testColorPreservationMath();
 };

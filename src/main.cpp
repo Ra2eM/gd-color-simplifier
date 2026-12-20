@@ -211,20 +211,35 @@ class $modify(ColorSimplifierEditorUI, EditorUI) {
             plan.summaryMessage,
             "Cancel",
             "Confirm",
-            [this, masterChannel = plan.masterChannelID](bool confirmed) {
+            [this, initialObjects = selection.objects, masterChannel = plan.masterChannelID](bool confirmed) {
                 if (!confirmed) {
                     showSelectionFeedback("Color simplification cancelled.", geode::NotificationIcon::Info);
                     return;
                 }
 
-                auto const selection = readEditorSelection(this, m_editorLayer);
-                auto* editorObjects = m_editorLayer->getAllObjects();
-                if (!editorObjects) return;
+                // 1 & 2. Confirm editor and active layer still exist
+                if (!m_editorLayer || m_editorLayer != LevelEditorLayer::get()) {
+                    showSelectionFeedback("Error: Active level editor layer changed or unavailable.", geode::NotificationIcon::Error);
+                    return;
+                }
 
-                std::vector<GameObject*> mutableSelected;
-                mutableSelected.reserve(selection.objects.size());
-                for (auto* obj : selection.objects) {
-                    mutableSelected.push_back(const_cast<GameObject*>(obj));
+                // 3 & 4 & 5. Re-read current selection and require zero invalid references
+                auto const currentSelection = readEditorSelection(this, m_editorLayer);
+                if (!currentSelection.readable || currentSelection.invalidReferences > 0) {
+                    showSelectionFeedback("Error: Selection became invalid or unreadable.", geode::NotificationIcon::Error);
+                    return;
+                }
+
+                // 6 & 7. Compare selected-object sets
+                if (currentSelection.objects.size() != initialObjects.size()) {
+                    showSelectionFeedback("Error: Selection changed since preview. Aborted.", geode::NotificationIcon::Error);
+                    return;
+                }
+
+                auto* editorObjects = m_editorLayer->getAllObjects();
+                if (!editorObjects) {
+                    showSelectionFeedback("Error: Level editor objects unavailable.", geode::NotificationIcon::Error);
+                    return;
                 }
 
                 std::vector<GameObject const*> levelObjects;
@@ -235,6 +250,24 @@ class $modify(ColorSimplifierEditorUI, EditorUI) {
                     );
                 }
 
+                // 8 & 9. Re-run inspection and planning and verify master channel is still valid
+                auto currentPlan = ColorSimplifierManager::planSimplification(
+                    currentSelection.objects,
+                    levelObjects,
+                    m_editorLayer
+                );
+                if (!currentPlan.valid || currentPlan.masterChannelID != masterChannel) {
+                    showSelectionFeedback("Error: Master channel or plan no longer valid. Aborted.", geode::NotificationIcon::Error);
+                    return;
+                }
+
+                std::vector<GameObject*> mutableSelected;
+                mutableSelected.reserve(currentSelection.objects.size());
+                for (auto* obj : currentSelection.objects) {
+                    mutableSelected.push_back(const_cast<GameObject*>(obj));
+                }
+
+                // 10. Execute
                 bool success = ColorSimplifierManager::executeSimplification(
                     this,
                     m_editorLayer,

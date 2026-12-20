@@ -71,7 +71,7 @@ public:
     );
     static std::optional<RGBColor> resolveChannelRGB(int colorID, LevelEditorLayer* editorLayer);
 
-    // Master Channel Discovery & Planning (CHANGE 3 & 4)
+    // Master Channel Discovery & Planning (No obsolete overload)
     static int findMasterColorChannel(
         ObjectColorInspectionReport const& report,
         LevelEditorLayer* editorLayer
@@ -82,7 +82,7 @@ public:
         LevelEditorLayer* editorLayer
     );
 
-    // Transaction & Rollback Execution (CHANGE 6)
+    // Transaction & Rollback Execution with Inspection Enforcement
     static bool executeSimplification(
         EditorUI* editorUI,
         LevelEditorLayer* editorLayer,
@@ -91,7 +91,7 @@ public:
         int masterChannelID
     );
 
-    // Comprehensive Production Unit Tests (CHANGE 7)
+    // Comprehensive Production Unit Tests
     static bool runAllUnitTests();
     static bool testHueWrapping();
     static bool testAchromaticHandling();

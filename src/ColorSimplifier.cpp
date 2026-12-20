@@ -11,6 +11,7 @@
 #include <Geode/binding/LevelEditorLayer.hpp>
 #include <Geode/binding/GJEffectManager.hpp>
 #include <Geode/binding/ColorAction.hpp>
+#include <Geode/binding/ColorActionSprite.hpp>
 #include <Geode/binding/GameToolbox.hpp>
 #include <Geode/loader/Log.hpp>
 #include <Geode/utils/casts.hpp>
@@ -810,6 +811,137 @@ MasterChannel985Status ColorSimplifierManager::inspectMasterChannel985(
     return evaluateMasterChannel985(snapshot);
 }
 
+std::string ColorSimplifierManager::serializeChannel985Entry() {
+    // GD kS38 color channel record format for dedicated white master channel 985:
+    // 1=fromR, 2=fromG, 3=fromB, 11=toR, 12=toG, 13=toB, 4=playerColor(-1=none),
+    // 6=channelID(985), 7=opacity(1), 15=blending(0), 18=copyOpacity(0), 8=1
+    return "1_255_2_255_3_255_11_255_12_255_13_255_4_-1_6_" +
+        std::to_string(kMasterChannelID) + "_7_1_15_1_18_0_8_1";
+}
+
+bool ColorSimplifierManager::parseChannel985Entry(
+    std::string const& entry,
+    Channel985Snapshot& outSnapshot
+) {
+    outSnapshot = Channel985Snapshot{};
+    std::unordered_map<int, std::string> kv;
+    std::vector<std::string> tokens;
+    std::size_t start = 0;
+    while (start <= entry.size()) {
+        std::size_t const pos = entry.find('_', start);
+        if (pos == std::string::npos) {
+            tokens.push_back(entry.substr(start));
+            break;
+        }
+        tokens.push_back(entry.substr(start, pos - start));
+        start = pos + 1;
+    }
+    if (tokens.size() < 2 || (tokens.size() % 2) != 0) {
+        return false;
+    }
+    for (std::size_t i = 0; i + 1 < tokens.size(); i += 2) {
+        int key = 0;
+        if (!parseStrictInt(tokens[i].c_str(), key)) {
+            return false;
+        }
+        kv[key] = tokens[i + 1];
+    }
+    auto readInt = [&](int key, int fallback) -> int {
+        auto it = kv.find(key);
+        int parsed = fallback;
+        if (it != kv.end() && parseStrictInt(it->second.c_str(), parsed)) {
+            return parsed;
+        }
+        return fallback;
+    };
+    auto readFloat = [&](int key, float fallback) -> float {
+        auto it = kv.find(key);
+        if (it == kv.end() || it->second.empty()) {
+            return fallback;
+        }
+        char* end = nullptr;
+        float const v = std::strtof(it->second.c_str(), &end);
+        return (end != it->second.c_str() && *end == '\0' && std::isfinite(v)) ? v : fallback;
+    };
+    if (readInt(6, 0) != kMasterChannelID) {
+        return false;
+    }
+    int const r = std::clamp(readInt(1, 255), 0, 255);
+    int const g = std::clamp(readInt(2, 255), 0, 255);
+    int const b = std::clamp(readInt(3, 255), 0, 255);
+    int const toR = std::clamp(readInt(11, r), 0, 255);
+    int const toG = std::clamp(readInt(12, g), 0, 255);
+    int const toB = std::clamp(readInt(13, b), 0, 255);
+    int const playerRaw = readInt(4, -1);
+    outSnapshot.exists = true;
+    outSnapshot.r = static_cast<std::uint8_t>(r);
+    outSnapshot.g = static_cast<std::uint8_t>(g);
+    outSnapshot.b = static_cast<std::uint8_t>(b);
+    outSnapshot.activeR = static_cast<std::uint8_t>(toR);
+    outSnapshot.activeG = static_cast<std::uint8_t>(toG);
+    outSnapshot.activeB = static_cast<std::uint8_t>(toB);
+    outSnapshot.fromOpacity = readFloat(7, 1.0f);
+    outSnapshot.toOpacity = outSnapshot.fromOpacity;
+    outSnapshot.blending = readInt(5, 0) != 0;
+    outSnapshot.copyID = readInt(9, 0);
+    outSnapshot.playerColor = (playerRaw == 1 || playerRaw == 2) ? playerRaw : 0;
+    return true;
+}
+
+std::string ColorSimplifierManager::serializeHSVString(HSVColor const& hsv) {
+    char buf[128];
+    std::snprintf(
+        buf,
+        sizeof(buf),
+        "%.6fa%.6fa%.6fa%da%d",
+        hsv.h,
+        hsv.s,
+        hsv.v,
+        hsv.absoluteSaturation ? 1 : 0,
+        hsv.absoluteBrightness ? 1 : 0
+    );
+    return std::string(buf);
+}
+
+bool ColorSimplifierManager::parseHSVString(std::string const& text, HSVColor& outHSV) {
+    std::vector<std::string> parts;
+    std::size_t start = 0;
+    while (start <= text.size()) {
+        std::size_t const pos = text.find('a', start);
+        if (pos == std::string::npos) {
+            parts.push_back(text.substr(start));
+            break;
+        }
+        parts.push_back(text.substr(start, pos - start));
+        start = pos + 1;
+    }
+    if (parts.size() != 5) {
+        return false;
+    }
+    auto parseF = [](std::string const& s, float& dst) -> bool {
+        if (s.empty()) return false;
+        char* end = nullptr;
+        float const v = std::strtof(s.c_str(), &end);
+        if (end == s.c_str() || *end != '\0' || !std::isfinite(v)) return false;
+        dst = v;
+        return true;
+    };
+    int absS = 0;
+    int absV = 0;
+    HSVColor parsed;
+    if (!parseF(parts[0], parsed.h) ||
+        !parseF(parts[1], parsed.s) ||
+        !parseF(parts[2], parsed.v) ||
+        !parseStrictInt(parts[3].c_str(), absS) ||
+        !parseStrictInt(parts[4].c_str(), absV)) {
+        return false;
+    }
+    parsed.absoluteSaturation = (absS != 0);
+    parsed.absoluteBrightness = (absV != 0);
+    outHSV = parsed;
+    return true;
+}
+
 std::vector<SkipReasonSummary> ColorSimplifierManager::groupSkipDiagnostics(
     std::span<SkippedObjectDiagnostic const> entries
 ) {
@@ -906,9 +1038,11 @@ ColorSimplificationPlan ColorSimplifierManager::planPureSlots(
                 eval.primaryColorID,
                 eval.secondaryColorID,
                 slotLabel,
+                usesHSV ? std::optional<HSVColor>(hsv) : std::nullopt,
                 std::nullopt,
                 std::nullopt,
                 std::nullopt,
+                colorID <= 0 ? "unsupported-behavior" : "implementation-limitation",
                 reason,
                 colorID <= 0 ? "invalidChannelID(<=0)" : "resolveChannelRGB==nullopt",
                 colorID > 0
@@ -941,9 +1075,11 @@ ColorSimplificationPlan ColorSimplifierManager::planPureSlots(
                 eval.primaryColorID,
                 eval.secondaryColorID,
                 slotLabel,
+                usesHSV ? std::optional<HSVColor>(hsv) : std::nullopt,
                 comp.originalRenderedRGB,
                 comp.attemptedHSV,
                 comp.resultingRenderedRGB,
+                "implementation-limitation",
                 reason,
                 "computeWhiteBasedCompensation==nullopt",
                 true
@@ -965,18 +1101,21 @@ ColorSimplificationPlan ColorSimplifierManager::planPureSlots(
                 (eval.hasPrimary && eval.hasSecondary) ? "primary+secondary" :
                 eval.hasPrimary ? "primary" :
                 eval.hasSecondary ? "secondary" : "object";
+            bool const supportable = eval.theoreticallySupportable || isReasonTheoreticallySupportable(reason);
             plan.skippedObjects.push_back({
                 eval.objectID,
                 eval.objectType,
                 eval.primaryColorID,
                 eval.secondaryColorID,
                 slotLabel,
+                eval.primaryUsesHSV ? std::optional<HSVColor>(eval.primaryHSV) : std::nullopt,
                 std::nullopt,
                 std::nullopt,
                 std::nullopt,
+                supportable ? "implementation-limitation" : "unsupported-behavior",
                 reason,
                 condition,
-                eval.theoreticallySupportable || isReasonTheoreticallySupportable(reason)
+                supportable
             });
             continue;
         }
@@ -1077,6 +1216,7 @@ bool ColorSimplifierManager::executeSlotTransaction(
         bool absSat = false;
         bool absVal = false;
         bool usesHSV = false;
+        bool ownerUsesHSV = false;
     };
 
     std::vector<SlotBackup> backups;
@@ -1096,7 +1236,8 @@ bool ColorSimplifierManager::executeSlotTransaction(
             *target.v,
             *target.absSat,
             *target.absVal,
-            *target.usesHSV
+            *target.usesHSV,
+            target.ownerUsesHSV ? *target.ownerUsesHSV : false
         });
     }
 
@@ -1114,6 +1255,9 @@ bool ColorSimplifierManager::executeSlotTransaction(
             *t.absSat = mutation.newHSV.absoluteSaturation;
             *t.absVal = mutation.newHSV.absoluteBrightness;
             *t.usesHSV = mutation.newUsesHSV;
+            if (t.ownerUsesHSV) {
+                *t.ownerUsesHSV = mutation.newUsesHSV;
+            }
         }
         return true;
     }
@@ -1128,6 +1272,9 @@ bool ColorSimplifierManager::executeSlotTransaction(
             *backup.target.absSat = backup.absSat;
             *backup.target.absVal = backup.absVal;
             *backup.target.usesHSV = backup.usesHSV;
+            if (backup.target.ownerUsesHSV) {
+                *backup.target.ownerUsesHSV = backup.ownerUsesHSV;
+            }
         }
         return false;
     }
@@ -1235,7 +1382,7 @@ ColorSimplificationPlan ColorSimplifierManager::planSimplification(
                 inspection.object->m_baseColor) {
                 eval.hasPrimary = true;
                 eval.primaryColorID = inspection.primary.effectiveColorID;
-                eval.primaryUsesHSV = inspection.primary.usesHSV;
+                eval.primaryUsesHSV = inspection.primary.usesHSV || inspection.baseUsesHSV;
                 eval.primaryHSV = {
                     inspection.primary.hsv.hue,
                     inspection.primary.hsv.saturation,
@@ -1252,7 +1399,7 @@ ColorSimplificationPlan ColorSimplifierManager::planSimplification(
                 inspection.object->m_detailColor) {
                 eval.hasSecondary = true;
                 eval.secondaryColorID = inspection.secondary.effectiveColorID;
-                eval.secondaryUsesHSV = inspection.secondary.usesHSV;
+                eval.secondaryUsesHSV = inspection.secondary.usesHSV || inspection.detailUsesHSV;
                 eval.secondaryHSV = {
                     inspection.secondary.hsv.hue,
                     inspection.secondary.hsv.saturation,
@@ -1300,15 +1447,17 @@ ColorSimplificationPlan ColorSimplifierManager::planSimplification(
     for (std::size_t i = 0; i < maxDetailed; ++i) {
         auto const& s = plan.skippedObjects[i];
         geode::log::info(
-            "  Skipped[{}]: objID={}, type={}, primary={}, secondary={}, slot={}, origRGB={}, calcHSV={}, condition={}, supportable={}, reason={}",
+            "  Skipped[{}]: objID={}, type={}, primary={}, secondary={}, slot={}, origHSV={}, origRGB={}, calcHSV={}, category={}, condition={}, supportable={}, reason={}",
             i,
             s.objectID,
             s.objectType,
             s.primaryColorID,
             s.secondaryColorID,
             s.inspectedSlot,
+            s.originalHSV ? formatHSV(*s.originalHSV) : "n/a",
             s.originalRenderedRGB ? formatRGB255(*s.originalRenderedRGB) : "n/a",
             s.calculatedHSV ? formatHSV(*s.calculatedHSV) : "n/a",
+            s.rejectionCategory,
             s.failedCondition,
             s.theoreticallySupportable ? "yes" : "no",
             s.reason
@@ -1386,7 +1535,7 @@ bool ColorSimplifierManager::executeSimplification(
     pendingConversions.reserve(selectedObjects.size() * 2);
     snapshotTargets.reserve(selectedObjects.size() * 2);
 
-    auto makeSlotRef = [](GJSpriteColor* color) -> ColorSlotRef {
+    auto makeSlotRef = [](GJSpriteColor* color, bool* ownerUsesHSV) -> ColorSlotRef {
         return {
             &color->m_colorID,
             &color->m_opacity,
@@ -1395,11 +1544,12 @@ bool ColorSimplifierManager::executeSimplification(
             &color->m_hsv.v,
             &color->m_hsv.absoluteSaturation,
             &color->m_hsv.absoluteBrightness,
-            &color->m_usesHSV
+            &color->m_usesHSV,
+            ownerUsesHSV
         };
     };
 
-    auto buildConversion = [&](ColorSlotSnapshot const& snapshot) -> std::optional<WhiteCompensationResult> {
+    auto buildConversion = [&](ColorSlotSnapshot const& snapshot, bool ownerUsesHSV) -> std::optional<WhiteCompensationResult> {
         if (!snapshot.present ||
             snapshot.effectiveColorID == kMasterChannelID ||
             snapshot.effectiveColorID <= 0) {
@@ -1409,7 +1559,9 @@ bool ColorSimplifierManager::executeSimplification(
         if (!sourceRGB) {
             return std::nullopt;
         }
-        auto comp = makeWhiteCompensation(snapshot, *sourceRGB);
+        ColorSlotSnapshot effective = snapshot;
+        effective.usesHSV = snapshot.usesHSV || ownerUsesHSV;
+        auto comp = makeWhiteCompensation(effective, *sourceRGB);
         if (!comp.modifier.has_value() || !comp.originalRenderedRGB.has_value()) {
             return std::nullopt;
         }
@@ -1427,14 +1579,14 @@ bool ColorSimplifierManager::executeSimplification(
             continue;
         }
         if (object->m_baseColor) {
-            snapshotTargets.push_back(makeSlotRef(object->m_baseColor));
+            snapshotTargets.push_back(makeSlotRef(object->m_baseColor, &object->m_baseUsesHSV));
         }
         if (object->m_detailColor) {
-            snapshotTargets.push_back(makeSlotRef(object->m_detailColor));
+            snapshotTargets.push_back(makeSlotRef(object->m_detailColor, &object->m_detailUsesHSV));
         }
         if (hasClassification(inspection, ColorClassification::PrimaryColor) &&
             object->m_baseColor) {
-            if (auto comp = buildConversion(inspection.primary)) {
+            if (auto comp = buildConversion(inspection.primary, inspection.baseUsesHSV)) {
                 pendingConversions.push_back({
                     object,
                     object->m_baseColor,
@@ -1447,7 +1599,7 @@ bool ColorSimplifierManager::executeSimplification(
         }
         if (hasClassification(inspection, ColorClassification::SecondaryColor) &&
             object->m_detailColor) {
-            if (auto comp = buildConversion(inspection.secondary)) {
+            if (auto comp = buildConversion(inspection.secondary, inspection.detailUsesHSV)) {
                 pendingConversions.push_back({
                     object,
                     object->m_detailColor,
@@ -1464,7 +1616,8 @@ bool ColorSimplifierManager::executeSimplification(
         return false;
     }
 
-    // Backup & initialize dedicated white master channel 985 if needed.
+    // Backup & initialize dedicated white master channel 985 (ColorAction +
+    // m_colorActionDict registration + ColorActionSprite runtime cache).
     struct Action985Backup {
         ColorAction* action = nullptr;
         int colorID = 0;
@@ -1477,22 +1630,30 @@ bool ColorSimplifierManager::executeSimplification(
         int playerColor = 0;
         int copyID = 0;
     };
+    struct Sprite985Backup {
+        ColorActionSprite* sprite = nullptr;
+        cocos2d::ccColor3B color{255, 255, 255};
+    };
 
     Action985Backup backup985;
+    Sprite985Backup spriteBackup985;
     bool modifiedAction985 = false;
+    bool modifiedSprite985 = false;
     auto restoreAction985 = [&]() {
-        if (!modifiedAction985 || !backup985.action) {
-            return;
+        if (modifiedAction985 && backup985.action) {
+            backup985.action->m_colorID = backup985.colorID;
+            backup985.action->m_fromColor = backup985.fromColor;
+            backup985.action->m_toColor = backup985.toColor;
+            backup985.action->m_fromOpacity = backup985.fromOpacity;
+            backup985.action->m_toOpacity = backup985.toOpacity;
+            backup985.action->m_currentOpacity = backup985.currentOpacity;
+            backup985.action->m_blending = backup985.blending;
+            backup985.action->m_playerColor = backup985.playerColor;
+            backup985.action->m_copyID = backup985.copyID;
         }
-        backup985.action->m_colorID = backup985.colorID;
-        backup985.action->m_fromColor = backup985.fromColor;
-        backup985.action->m_toColor = backup985.toColor;
-        backup985.action->m_fromOpacity = backup985.fromOpacity;
-        backup985.action->m_toOpacity = backup985.toOpacity;
-        backup985.action->m_currentOpacity = backup985.currentOpacity;
-        backup985.action->m_blending = backup985.blending;
-        backup985.action->m_playerColor = backup985.playerColor;
-        backup985.action->m_copyID = backup985.copyID;
+        if (modifiedSprite985 && spriteBackup985.sprite) {
+            spriteBackup985.sprite->m_color = spriteBackup985.color;
+        }
     };
 
     if (masterStatus.needsInitialization) {
@@ -1524,20 +1685,42 @@ bool ColorSimplifierManager::executeSimplification(
         action985->m_playerColor = 0;
         action985->m_copyID = 0;
 
+        // Guarantee registration in m_colorActionDict for level kS38 serialization.
+        if (!checkChannelExistsReadOnly(effectManager, kMasterChannelID)) {
+            effectManager->setColorAction(action985, kMasterChannelID);
+        }
+
+        // Sync ColorActionSprite runtime cache so activeColorForIndex(985) reflects #FFFFFF immediately.
+        if (auto* sprite985 = effectManager->getColorSprite(kMasterChannelID)) {
+            spriteBackup985 = {sprite985, sprite985->m_color};
+            modifiedSprite985 = true;
+            sprite985->m_color = {255, 255, 255};
+        }
+
+        bool const registeredInDict = checkChannelExistsReadOnly(effectManager, kMasterChannelID);
         auto const verifyActive = effectManager->activeColorForIndex(kMasterChannelID);
-        if (action985->m_fromColor.r != 255 || action985->m_fromColor.g != 255 || action985->m_fromColor.b != 255 ||
+        if (!registeredInDict ||
+            action985->m_colorID != kMasterChannelID ||
+            action985->m_fromColor.r != 255 || action985->m_fromColor.g != 255 || action985->m_fromColor.b != 255 ||
             action985->m_toColor.r != 255 || action985->m_toColor.g != 255 || action985->m_toColor.b != 255 ||
             verifyActive.r != 255 || verifyActive.g != 255 || verifyActive.b != 255) {
             restoreAction985();
-            geode::log::error("Master channel 985 pure-white verification failed after initialization.");
+            geode::log::error(
+                "Master channel 985 pure-white verification failed after initialization (registered={}, active=({},{},{})).",
+                registeredInDict,
+                verifyActive.r,
+                verifyActive.g,
+                verifyActive.b
+            );
             return false;
         }
     }
 
-    // Snapshot original slot values before committing so post-commit verification
-    // failure can also roll back cleanly.
+    // Snapshot original slot + ownerUsesHSV values before committing so post-commit
+    // verification failure can roll back completely.
     struct FullSlotBackup {
         GJSpriteColor* slot = nullptr;
+        bool* ownerUsesHSV = nullptr;
         int colorID = 0;
         float opacity = 1.0f;
         float h = 0.0f;
@@ -1546,6 +1729,7 @@ bool ColorSimplifierManager::executeSimplification(
         bool absSat = false;
         bool absVal = false;
         bool usesHSV = false;
+        bool ownerUsesHSVVal = false;
     };
     std::vector<FullSlotBackup> fullBackups;
     fullBackups.reserve(pendingConversions.size());
@@ -1558,8 +1742,12 @@ bool ColorSimplifierManager::executeSimplification(
             return false;
         }
         auto* s = conversion.slot;
+        bool* ownerFlag = conversion.isPrimary
+            ? &conversion.object->m_baseUsesHSV
+            : &conversion.object->m_detailUsesHSV;
         fullBackups.push_back({
             s,
+            ownerFlag,
             s->m_colorID,
             s->m_opacity,
             s->m_hsv.h,
@@ -1567,10 +1755,11 @@ bool ColorSimplifierManager::executeSimplification(
             s->m_hsv.v,
             s->m_hsv.absoluteSaturation,
             s->m_hsv.absoluteBrightness,
-            s->m_usesHSV
+            s->m_usesHSV,
+            *ownerFlag
         });
         mutations.push_back({
-            makeSlotRef(s),
+            makeSlotRef(s, ownerFlag),
             kMasterChannelID,
             conversion.preservedHSV,
             conversion.usesHSV
@@ -1582,10 +1771,49 @@ bool ColorSimplifierManager::executeSimplification(
         return false;
     }
 
-    // POST-COMMIT VERIFICATION: confirm every converted slot points to channel 985
-    // and reproduces the exact original 8-bit RGB from pure white (255, 255, 255).
+    // POST-COMMIT VERIFICATION: confirm channel 985 is registered & active white,
+    // AND every converted object slot actually references channel 985 (m_colorID
+    // and getColorMode), has synchronized m_usesHSV/ownerUsesHSV flags, and
+    // reproduces exact original 8-bit RGB via GameToolbox::transformColor from #FFFFFF.
+    bool const ch985Registered = checkChannelExistsReadOnly(effectManager, kMasterChannelID);
+    auto const ch985Active = effectManager->activeColorForIndex(kMasterChannelID);
+    bool postCommitOk = ch985Registered &&
+        ch985Active.r == 255 && ch985Active.g == 255 && ch985Active.b == 255;
+
+    auto rollbackAll = [&]() {
+        for (auto const& b : fullBackups) {
+            b.slot->m_colorID = b.colorID;
+            b.slot->m_opacity = b.opacity;
+            b.slot->m_hsv.h = b.h;
+            b.slot->m_hsv.s = b.s;
+            b.slot->m_hsv.v = b.v;
+            b.slot->m_hsv.absoluteSaturation = b.absSat;
+            b.slot->m_hsv.absoluteBrightness = b.absVal;
+            b.slot->m_usesHSV = b.usesHSV;
+            if (b.ownerUsesHSV) {
+                *b.ownerUsesHSV = b.ownerUsesHSVVal;
+            }
+        }
+        restoreAction985();
+    };
+
+    if (!postCommitOk) {
+        geode::log::error(
+            "Post-commit master channel 985 verification failed (registered={}, active=({},{},{})). Rolling back.",
+            ch985Registered,
+            ch985Active.r,
+            ch985Active.g,
+            ch985Active.b
+        );
+        rollbackAll();
+        return false;
+    }
+
     for (auto const& conversion : pendingConversions) {
         auto* s = conversion.slot;
+        bool const ownerUsesHSV = conversion.isPrimary
+            ? conversion.object->m_baseUsesHSV
+            : conversion.object->m_detailUsesHSV;
         HSVColor appliedHSV{
             s->m_usesHSV ? s->m_hsv.h : 0.0f,
             s->m_usesHSV ? s->m_hsv.s : 1.0f,
@@ -1595,29 +1823,31 @@ bool ColorSimplifierManager::executeSimplification(
         };
         RGBColor const afterRGB = applyGDHSV(kMasterBaseRGB, appliedHSV);
         if (s->m_colorID != kMasterChannelID ||
+            s->getColorMode() != kMasterChannelID ||
+            s->m_usesHSV != conversion.usesHSV ||
+            ownerUsesHSV != conversion.usesHSV ||
             !sameRenderedRGB(afterRGB, conversion.expectedRenderedRGB)) {
             geode::log::error(
-                "Post-commit verification failed for slot on objID={}: channel={}, expected={}, got={}. Rolling back.",
+                "Post-commit verification failed for {} slot on objID={}: m_colorID={}, getColorMode={}, usesHSV={}, ownerUsesHSV={}, expected={}, got={}. Rolling back.",
+                conversion.isPrimary ? "primary" : "secondary",
                 conversion.object->m_objectID,
                 s->m_colorID,
+                s->getColorMode(),
+                s->m_usesHSV,
+                ownerUsesHSV,
                 formatRGB255(conversion.expectedRenderedRGB),
                 formatRGB255(afterRGB)
             );
-            for (auto const& b : fullBackups) {
-                b.slot->m_colorID = b.colorID;
-                b.slot->m_opacity = b.opacity;
-                b.slot->m_hsv.h = b.h;
-                b.slot->m_hsv.s = b.s;
-                b.slot->m_hsv.v = b.v;
-                b.slot->m_hsv.absoluteSaturation = b.absSat;
-                b.slot->m_hsv.absoluteBrightness = b.absVal;
-                b.slot->m_usesHSV = b.usesHSV;
-            }
-            restoreAction985();
+            rollbackAll();
             return false;
         }
     }
 
+    geode::log::info(
+        "Committed {} slot conversion(s) to verified white master channel 985 (registered={}, active=255,255,255).",
+        pendingConversions.size(),
+        ch985Registered
+    );
     return true;
 }
 
@@ -1634,6 +1864,9 @@ bool ColorSimplifierManager::runAllUnitTests() {
         testWhiteBasedBrightnessAndSaturationExtremes() &&
         testNonReproducibleColorsSkipped() &&
         testMasterChannel985ValidationAndConflict() &&
+        testChannel985SerializationAndLevelCopy() &&
+        testActualObjectSlotAssignmentAndHSVSync() &&
+        testDynamicAndTriggerDependentRejected() &&
         testCopyToNewLevelWithoutSourceChannels() &&
         testLargeSelectionDiagnosticsGrouping() &&
         testTransactionSuccessAndRollback() &&
@@ -2002,6 +2235,134 @@ bool ColorSimplifierManager::testLargeSelectionDiagnosticsGrouping() {
         plan.summaryMessage.find("(74)") != std::string::npos;
 }
 
+bool ColorSimplifierManager::testChannel985SerializationAndLevelCopy() {
+    // 1. Serialize dedicated white master channel 985 in GD kS38 format and parse back.
+    std::string const ks38Entry = serializeChannel985Entry();
+    Channel985Snapshot parsed985;
+    if (!parseChannel985Entry(ks38Entry, parsed985)) {
+        return false;
+    }
+    MasterChannel985Status const parsedStatus = evaluateMasterChannel985(parsed985);
+    if (!parsedStatus.valid || !parsedStatus.exists || parsedStatus.needsInitialization || !parsedStatus.isPureWhite) {
+        return false;
+    }
+
+    // 2. Round-trip HSV strings for multiple distinct colors moved to channel 985
+    //    into a fresh destination level with ZERO original source channels (1..4).
+    RGBColor const originals[] = {
+        {1.0f, 0.0f, 0.0f},
+        {0.0f, 1.0f, 0.0f},
+        {0.0f, 0.0f, 1.0f},
+        {1.0f, 1.0f, 0.0f}
+    };
+    struct SerializedSlot {
+        int channelID;
+        bool usesHSV;
+        std::string hsvStr;
+        RGBColor expectedRGB;
+    };
+    std::vector<SerializedSlot> copied;
+    for (auto const& src : originals) {
+        auto comp = computeWhiteBasedCompensation(false, {}, src, &softwareTransformAdditive);
+        if (!comp.modifier || !comp.originalRenderedRGB) {
+            return false;
+        }
+        copied.push_back({
+            kMasterChannelID,
+            comp.modifier->usesHSV,
+            serializeHSVString(comp.modifier->hsv),
+            *comp.originalRenderedRGB
+        });
+    }
+
+    RGBColor const destBase{parsed985.r / 255.0f, parsed985.g / 255.0f, parsed985.b / 255.0f};
+    for (auto const& slot : copied) {
+        if (slot.channelID != 985) {
+            return false;
+        }
+        HSVColor destHSV;
+        if (!parseHSVString(slot.hsvStr, destHSV)) {
+            return false;
+        }
+        RGBColor const rendered = slot.usesHSV
+            ? softwareTransformAdditive(destBase, destHSV)
+            : destBase;
+        if (!sameRenderedRGB(rendered, slot.expectedRGB)) {
+            return false;
+        }
+    }
+    return copied.size() == std::size(originals);
+}
+
+bool ColorSimplifierManager::testActualObjectSlotAssignmentAndHSVSync() {
+    struct MockSlot {
+        int colorID = 3;
+        int defaultColorID = 1004;
+        float opacity = 0.8f;
+        float h = 0.0f;
+        float s = 1.0f;
+        float v = 1.0f;
+        bool absSat = false;
+        bool absVal = false;
+        bool usesHSV = false;
+        bool ownerUsesHSV = false;
+        int getColorMode() const { return colorID != 0 ? colorID : defaultColorID; }
+        ColorSlotRef ref() {
+            return {&colorID, &opacity, &h, &s, &v, &absSat, &absVal, &usesHSV, &ownerUsesHSV};
+        }
+    };
+
+    MockSlot primary{3, 1004, 0.8f, 0.0f, 1.0f, 1.0f, false, false, false, false};
+    MockSlot secondary{5, 1004, 1.0f, 10.0f, 0.9f, 0.9f, false, false, true, true};
+    auto pComp = computeWhiteBasedCompensation(false, {}, {1.0f, 0.0f, 0.0f}, &softwareTransformAdditive);
+    auto sComp = computeWhiteBasedCompensation(true, {10.0f, 0.9f, 0.9f, false, false}, {0.1f, 0.4f, 1.0f}, &softwareTransformAdditive);
+    if (!pComp.modifier || !sComp.modifier) {
+        return false;
+    }
+
+    ColorSlotRef targets[] = {primary.ref(), secondary.ref()};
+    ColorSlotMutation mutations[] = {
+        {primary.ref(), kMasterChannelID, pComp.modifier->hsv, pComp.modifier->usesHSV},
+        {secondary.ref(), kMasterChannelID, sComp.modifier->hsv, sComp.modifier->usesHSV}
+    };
+    if (!executeSlotTransaction(targets, mutations)) {
+        return false;
+    }
+    return primary.colorID == 985 &&
+        primary.getColorMode() == 985 &&
+        primary.usesHSV == pComp.modifier->usesHSV &&
+        primary.ownerUsesHSV == pComp.modifier->usesHSV &&
+        secondary.colorID == 985 &&
+        secondary.getColorMode() == 985 &&
+        secondary.usesHSV == sComp.modifier->usesHSV &&
+        secondary.ownerUsesHSV == sComp.modifier->usesHSV &&
+        sameRenderedRGB(softwareTransformAdditive(kMasterBaseRGB, {primary.h, primary.s, primary.v, primary.absSat, primary.absVal}), *pComp.originalRenderedRGB) &&
+        sameRenderedRGB(softwareTransformAdditive(kMasterBaseRGB, {secondary.h, secondary.s, secondary.v, secondary.absSat, secondary.absVal}), *sComp.originalRenderedRGB);
+}
+
+bool ColorSimplifierManager::testDynamicAndTriggerDependentRejected() {
+    PureSlotEvaluation evals[] = {
+        {
+            false, false, true, 1, false, {}, RGBColor{1.0f, 0.0f, 0.0f},
+            false, 0, false, {}, std::nullopt,
+            1, 0, "Color channel is targeted by a level trigger.", "ColorClassification::TriggerDependent", false
+        },
+        {
+            false, true, true, 2, false, {}, RGBColor{0.0f, 1.0f, 0.0f},
+            false, 0, false, {}, std::nullopt,
+            899, 7, "Selected object is a trigger.", "m_isTrigger", false
+        }
+    };
+    MasterChannel985Status status = evaluateMasterChannel985({false, false, "", 255, 255, 255, 255, 255, 255, 1.f, 1.f, false, 0, 0});
+    auto plan = planPureSlots(evals, status, &softwareTransformAdditive);
+    return !plan.valid &&
+        plan.convertedObjectCount == 0 &&
+        plan.skippedObjectCount == 2 &&
+        plan.skippedObjects.size() == 2 &&
+        plan.skippedObjects[0].rejectionCategory == "unsupported-behavior" &&
+        plan.skippedObjects[1].rejectionCategory == "unsupported-behavior";
+}
+
 bool ColorSimplifierManager::testTransactionSuccessAndRollback() {
     struct FakeSlot {
         int colorID;
@@ -2012,12 +2373,13 @@ bool ColorSimplifierManager::testTransactionSuccessAndRollback() {
         bool absSat;
         bool absVal;
         bool usesHSV;
+        bool ownerUsesHSV;
         ColorSlotRef ref() {
-            return {&colorID, &opacity, &h, &s, &v, &absSat, &absVal, &usesHSV};
+            return {&colorID, &opacity, &h, &s, &v, &absSat, &absVal, &usesHSV, &ownerUsesHSV};
         }
     };
 
-    FakeSlot slot{4, 0.65f, 0.0f, 1.0f, 1.0f, false, false, false};
+    FakeSlot slot{4, 0.65f, 0.0f, 1.0f, 1.0f, false, false, false, false};
     ColorSlotRef targets[] = {slot.ref()};
     if (executeSlotTransaction(targets, {})) {
         return false;
@@ -2034,7 +2396,8 @@ bool ColorSimplifierManager::testTransactionSuccessAndRollback() {
         std::abs(slot.v - 0.0f) < 0.0001f &&
         slot.absSat == true &&
         slot.absVal == true &&
-        slot.usesHSV == true;
+        slot.usesHSV == true &&
+        slot.ownerUsesHSV == true;
 }
 
 bool ColorSimplifierManager::testTransactionRollback() {
@@ -2047,12 +2410,13 @@ bool ColorSimplifierManager::testTransactionRollback() {
         bool absSat;
         bool absVal;
         bool usesHSV;
+        bool ownerUsesHSV;
         ColorSlotRef ref() {
-            return {&colorID, &opacity, &h, &s, &v, &absSat, &absVal, &usesHSV};
+            return {&colorID, &opacity, &h, &s, &v, &absSat, &absVal, &usesHSV, &ownerUsesHSV};
         }
     };
 
-    FakeSlot first{7, 0.75f, 12.5f, 0.6f, 0.8f, false, true, false};
+    FakeSlot first{7, 0.75f, 12.5f, 0.6f, 0.8f, false, true, false, false};
     ColorSlotRef targets[] = {first.ref()};
     ColorSlotMutation failingMutations[] = {
         {first.ref(), kMasterChannelID, {-30.0f, 0.8f, -0.1f, true, true}, true},
@@ -2068,5 +2432,6 @@ bool ColorSimplifierManager::testTransactionRollback() {
         std::abs(first.v - 0.8f) < 0.0001f &&
         first.absSat == false &&
         first.absVal == true &&
-        first.usesHSV == false;
+        first.usesHSV == false &&
+        first.ownerUsesHSV == false;
 }

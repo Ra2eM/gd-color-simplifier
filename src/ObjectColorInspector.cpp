@@ -89,12 +89,23 @@ bool isPulseTrigger(GameObject const& object) {
     return object.m_objectID == ObjectID::PulseTrigger;
 }
 
+int resolveLegacyColorChannelTrigger(int objectID) {
+    switch (objectID) {
+        case ObjectID::LegacyColor1Trigger:
+            return 1;
+        case ObjectID::LegacyColor2Trigger:
+            return 2;
+        case ObjectID::LegacyColor3Trigger:
+            return 3;
+        case ObjectID::LegacyColor4Trigger:
+            return 4;
+        default:
+            return 0;
+    }
+}
+
 bool isUnresolvedColorTrigger(GameObject const& object) {
-    return object.m_objectID == ObjectID::LegacyColor1Trigger ||
-        object.m_objectID == ObjectID::LegacyColor2Trigger ||
-        object.m_objectID == ObjectID::LegacyColor3Trigger ||
-        object.m_objectID == ObjectID::LegacyColor4Trigger ||
-        object.m_objectID == ObjectID::AreaTintTrigger ||
+    return object.m_objectID == ObjectID::AreaTintTrigger ||
         object.m_objectID == ObjectID::EditAreaTintTrigger ||
         object.m_objectID == ObjectID::EnterTintTrigger;
 }
@@ -486,7 +497,16 @@ ObjectColorInspectionReport inspectObjectColors(
             });
         }
 
-        if (isUnresolvedColorTrigger(*object)) {
+        if (int const legacyChannel = resolveLegacyColorChannelTrigger(object->m_objectID); legacyChannel > 0) {
+            TriggerColorSnapshot snap;
+            snap.present = true;
+            snap.triggerObjectID = object->m_objectID;
+            snap.targetColorID = legacyChannel;
+            snap.rawTargetID = legacyChannel;
+            snap.targetColorResolved = true;
+            channelTriggers[legacyChannel].push_back({ .snapshot = snap });
+        }
+        else if (isUnresolvedColorTrigger(*object)) {
             hasUnresolvedColorTrigger = true;
         }
         if (object->m_classType != GameObjectClassType::Effect) {
@@ -641,7 +661,7 @@ ObjectColorInspectionReport inspectObjectColors(
         if (object->m_baseOrDetailBlending) {
             addSpecialReason(inspection, "Uses base/detail color blending.");
         }
-        if (inspection.maybeNotColorable || inspection.solidColorBlock) {
+        if (inspection.maybeNotColorable) {
             addSpecialReason(inspection, "Uses a special or non-colorable object configuration.");
         }
         if (inspection.customGlowColor || inspection.glowColorUsesLightBackground) {
@@ -654,7 +674,11 @@ ObjectColorInspectionReport inspectObjectColors(
             addSpecialReason(inspection, "Uses object color for particle effects.");
         }
         if (object->m_classType != GameObjectClassType::Game) {
-            addSpecialReason(inspection, "Uses a non-standard game object class.");
+            addSpecialReason(
+                inspection,
+                "Uses a non-standard game object class (classType=" +
+                    std::to_string(static_cast<int>(object->m_classType)) + ")."
+            );
         }
 
         if (object->m_isTrigger || object->m_isColorTrigger ||

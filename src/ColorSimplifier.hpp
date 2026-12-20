@@ -31,9 +31,11 @@ struct SkippedObjectDiagnostic {
     int primaryColorID = 0;
     int secondaryColorID = 0;
     std::string inspectedSlot;
+    std::optional<HSVColor> originalHSV;
     std::optional<RGBColor> originalRenderedRGB;
     std::optional<HSVColor> calculatedHSV;
     std::optional<RGBColor> resultingRenderedRGB;
+    std::string rejectionCategory; // "unsupported-behavior" or "implementation-limitation"
     std::string reason;
     std::string failedCondition;
     bool theoreticallySupportable = false;
@@ -125,6 +127,7 @@ struct ColorSlotRef {
     bool* absSat = nullptr;
     bool* absVal = nullptr;
     bool* usesHSV = nullptr;
+    bool* ownerUsesHSV = nullptr; // GameObject::m_baseUsesHSV or m_detailUsesHSV
 };
 
 struct ColorSlotMutation {
@@ -158,7 +161,7 @@ class ColorSimplifierManager {
 public:
     using ColorTransformFn = RGBColor (*)(RGBColor const&, HSVColor const&);
 
-    // Dedicated fixed master channel owned by this mod.
+    // Dedicated fixed master channel owned by this mod (single source of truth).
     static constexpr int kMasterChannelID = 985;
     static constexpr std::uint8_t kMasterBaseByte = 255;
     static constexpr RGBColor kMasterBaseRGB{1.0f, 1.0f, 1.0f};
@@ -195,12 +198,16 @@ public:
         RGBColor const& sourceChannelRGB
     );
 
-    // Fixed Master Channel 985 Validation & Inspection
+    // Fixed Master Channel 985 Validation, Inspection & Serialization Helpers
     static MasterChannel985Status evaluateMasterChannel985(Channel985Snapshot const& snapshot);
     static MasterChannel985Status inspectMasterChannel985(
         std::span<GameObject const* const> levelObjects,
         LevelEditorLayer* editorLayer
     );
+    static std::string serializeChannel985Entry();
+    static bool parseChannel985Entry(std::string const& entry, Channel985Snapshot& outSnapshot);
+    static std::string serializeHSVString(HSVColor const& hsv);
+    static bool parseHSVString(std::string const& text, HSVColor& outHSV);
 
     static std::vector<SkipReasonSummary> groupSkipDiagnostics(
         std::span<SkippedObjectDiagnostic const> entries
@@ -243,6 +250,9 @@ public:
     static bool testWhiteBasedBrightnessAndSaturationExtremes();
     static bool testNonReproducibleColorsSkipped();
     static bool testMasterChannel985ValidationAndConflict();
+    static bool testChannel985SerializationAndLevelCopy();
+    static bool testActualObjectSlotAssignmentAndHSVSync();
+    static bool testDynamicAndTriggerDependentRejected();
     static bool testCopyToNewLevelWithoutSourceChannels();
     static bool testLargeSelectionDiagnosticsGrouping();
     static bool testTransactionSuccessAndRollback();

@@ -25,6 +25,52 @@ struct HSVColor {
     bool absoluteBrightness = false;
 };
 
+struct SkippedObjectDiagnostic {
+    int objectID = 0;
+    int objectType = 0;
+    int primaryColorID = 0;
+    int secondaryColorID = 0;
+    std::string inspectedSlot;
+    std::string reason;
+    std::string failedCondition;
+    bool theoreticallySupportable = false;
+};
+
+struct SkipReasonSummary {
+    std::string reason;
+    std::string failedCondition;
+    std::size_t count = 0;
+    bool theoreticallySupportable = false;
+    int sampleObjectID = 0;
+    int samplePrimaryID = 0;
+    int sampleSecondaryID = 0;
+};
+
+struct MasterChannelCandidate {
+    bool isSafeStaticObject = false;
+    bool isTrigger = false;
+    bool hasPrimary = false;
+    int primaryColorID = 0;
+    bool primaryResolvable = false;
+    bool hasSecondary = false;
+    int secondaryColorID = 0;
+    bool secondaryResolvable = false;
+    std::string unsafeReason;
+};
+
+struct MasterChannelDiagnostics {
+    std::size_t totalObjects = 0;
+    std::size_t safeObjects = 0;
+    std::size_t unsafeObjects = 0;
+    std::size_t validCandidateSlots = 0;
+    std::size_t invalidChannelSlots = 0;
+    std::size_t reservedChannelSlots = 0;
+    std::size_t unresolvedChannelSlots = 0;
+    int selectedMasterChannelID = 0;
+    std::vector<SkipReasonSummary> groupedRejectionReasons;
+    std::string summary;
+};
+
 struct ColorSimplificationPlan {
     bool valid = false;
     int masterChannelID = 0;
@@ -34,6 +80,9 @@ struct ColorSimplificationPlan {
     std::size_t skippedSlotCount = 0;
     std::size_t unsupportedCount = 0;
     std::vector<std::string> skipReasons;
+    std::vector<SkippedObjectDiagnostic> skippedObjects;
+    std::vector<SkipReasonSummary> groupedSkipReasons;
+    MasterChannelDiagnostics masterDiagnostics;
     std::string summaryMessage;
 };
 
@@ -73,6 +122,11 @@ struct PureSlotEvaluation {
     bool secondaryUsesHSV = false;
     HSVColor secondaryHSV{};
     std::optional<RGBColor> secondarySourceRGB;
+    int objectID = 0;
+    int objectType = 0;
+    std::string unsafeReason;
+    std::string failedCondition;
+    bool theoreticallySupportable = false;
 };
 
 struct ObjectColorSnapshotRecord {
@@ -126,6 +180,13 @@ public:
         RGBColor const& sourceRGB,
         RGBColor const& masterRGB
     );
+    static int selectBestMasterChannel(
+        std::span<MasterChannelCandidate const> candidates,
+        MasterChannelDiagnostics* outDiagnostics = nullptr
+    );
+    static std::vector<SkipReasonSummary> groupSkipDiagnostics(
+        std::span<SkippedObjectDiagnostic const> entries
+    );
     static ColorSimplificationPlan planPureSlots(
         std::span<PureSlotEvaluation const> evaluations,
         int masterChannelID,
@@ -142,6 +203,11 @@ public:
     static int findMasterColorChannel(
         ObjectColorInspectionReport const& report,
         LevelEditorLayer* editorLayer
+    );
+    static int findMasterColorChannel(
+        ObjectColorInspectionReport const& report,
+        LevelEditorLayer* editorLayer,
+        MasterChannelDiagnostics* outDiagnostics
     );
     static ColorSimplificationPlan planSimplification(
         std::span<GameObject const* const> selectedObjects,
@@ -170,6 +236,9 @@ public:
     static bool testHSVDisabledAndEnabledSlots();
     static bool testNonReproducibleColorsSkipped();
     static bool testMasterChannelValidation();
+    static bool testMasterChannelSelectionAndDiagnostics();
     static bool testPrimarySecondaryAndUnsupportedCounts();
+    static bool testLargeSelectionDiagnosticsGrouping();
+    static bool testTransactionSuccessAndRollback();
     static bool testTransactionRollback();
 };

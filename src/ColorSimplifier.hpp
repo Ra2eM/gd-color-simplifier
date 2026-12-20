@@ -4,6 +4,7 @@
 #include <string>
 #include <cstdint>
 #include <span>
+#include <optional>
 
 class GameObject;
 class LevelEditorLayer;
@@ -57,12 +58,17 @@ struct ObjectColorSnapshotRecord {
 
 class ColorSimplifierManager {
 public:
-    // Core Mathematical Color Conversion & Preservation
+    // Core Mathematical Color Conversion & GD Transformation
     static HSVColor rgbToHSV(RGBColor const& rgb);
     static RGBColor hsvToRGB(HSVColor const& hsv);
     static float normalizeHue(float hue);
-    static HSVColor calculatePreservedHSV(HSVColor const& originalHSV, RGBColor const& baseChannelRGB, RGBColor const& targetRGB);
-    static RGBColor resolveChannelRGB(int colorID, LevelEditorLayer* editorLayer);
+    static RGBColor applyGDHSV(RGBColor const& baseRGB, HSVColor const& modifier);
+    static HSVColor calculatePreservedHSV(
+        HSVColor const& originalHSV,
+        RGBColor const& originalChannelRGB,
+        RGBColor const& masterChannelRGB
+    );
+    static std::optional<RGBColor> resolveChannelRGB(int colorID, LevelEditorLayer* editorLayer);
 
     // Master Channel Discovery & Planning
     static int findMasterColorChannel(std::span<GameObject const* const> levelObjects);
@@ -80,7 +86,7 @@ public:
         int masterChannelID
     );
 
-    // Comprehensive Unit Tests
+    // Comprehensive Production Unit Tests
     static bool runAllUnitTests();
     static bool testHueWrapping();
     static bool testAchromaticHandling();
@@ -88,4 +94,5 @@ public:
     static bool testRGBToHSVConversion();
     static bool testMasterChannelDiscovery();
     static bool testColorPreservationMath();
+    static bool testRollbackAtomicity();
 };

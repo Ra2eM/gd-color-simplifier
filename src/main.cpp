@@ -1,9 +1,11 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/EditorUI.hpp>
 #include <Geode/ui/Notification.hpp>
+#include <Geode/ui/FLAlertLayer.hpp>
 
 #include "EditorSelection.hpp"
 #include "ObjectColorInspector.hpp"
+#include "ColorSimplifier.hpp"
 
 #include <cmath>
 #include <string>
@@ -190,30 +192,71 @@ class $modify(ColorSimplifierEditorUI, EditorUI) {
             );
         }
 
-        auto report = inspectObjectColors(selection.objects, levelObjects);
-        report.totalSelected += selection.invalidReferences;
-        report.invalidReferences += selection.invalidReferences;
-        if (!report.readable) {
-            showSelectionFeedback(
-                "Could not inspect the selected object colors.",
-                geode::NotificationIcon::Error
-            );
+        // Plan simplification and find master channel
+        auto plan = ColorSimplificationPlan::planSimplification(selection.objects, levelObjects);
+        if (!plan.valid) {
+            showSelectionFeedback(plan.summaryMessage, geode::NotificationIcon::Error);
             return;
         }
 
-        auto message =
-            "Inspected " + std::to_string(report.inspected) + "/" +
-            std::to_string(report.totalSelected) + " | invalid " +
-            std::to_string(report.invalidReferences) + "\nPrimary " +
-            std::to_string(report.withPrimaryColor) + " | secondary " +
-            std::to_string(report.withSecondaryColor) + " | channels " +
-            std::to_string(report.channelDependent) + "\nHSV " +
-            std::to_string(report.hsvAdjusted) + " | special " +
-            std::to_string(report.requiresSpecialHandling) + " | unsupported " +
-            std::to_string(report.unsupported);
-        auto const icon = report.unsupported == 0 && report.invalidReferences == 0
-            ? geode::NotificationIcon::Info
-            : geode::NotificationIcon::Warning;
-        showSelectionFeedback(message, icon, geode::NOTIFICATION_LONG_TIME);
+        // Run unit tests quietly
+        bool const testsPassed = ColorSimplifierManager::testHueWrapping() &&
+            ColorSimplifierManager::testAbsoluteSaturationClamp() &&
+            ColorSimplifierManager::testMasterChannelDiscovery();
+        if (!testsPassed) {
+            log::warn("Color simplifier internal unit tests reported warnings.");
+        }
+
+        // Show preview dialog with Confirm / Cancel options
+        FLAlertLayer::create(
+            "Simplify Colors Preview",
+            plan.summaryMessage,
+            "Cancel",
+            "Confirm",
+            [this, masterChannel = plan.masterChannelID](bool confirmed) {
+                if (!confirmed) {
+                    showSelectionFeedback("Color simplification cancelled.", geode::NotificationIcon::Info);
+                    return;
+                }
+
+                auto const selection = readEditorSelection(this, m_editorLayer);
+                auto* editorObjects = m_editorLayer->getAllObjects();
+                if (!editorObjects) return;
+
+                std::vector<GameObject*> mutableSelected;
+                mutableSelected.reserve(selection.objects.size());
+                for (auto* obj : selection.objects) {
+                    mutableSelected.push_back(const_cast<GameObject*>(obj));
+                }
+
+                std::vector<GameObject const*> levelObjects;
+                levelObjects.reserve(editorObjects->count());
+                for (unsigned int index = 0; index < editorObjects->count(); ++index) {
+                    levelObjects.push_back(
+                        static_cast<GameObject const*>(editorObjects->objectAtIndex(index))
+                    );
+                }
+
+                bool success = ColorSimplifierManager::executeSimplification(
+                    this,
+                    m_editorLayer,
+                    mutableSelected,
+                    levelObjects,
+                    masterChannel
+                );
+
+                if (success) {
+                    showSelectionFeedback(
+                        "Colors successfully simplified to channel " + std::to_string(masterChannel) + "!",
+                        geode::NotificationIcon::Success
+                    );
+                } else {
+                    showSelectionFeedback(
+                        "Color simplification failed. Changes rolled back.",
+                        geode::NotificationIcon::Error
+                    );
+                }
+            }
+        )->show();
     }
 };

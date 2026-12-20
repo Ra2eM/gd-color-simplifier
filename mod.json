@@ -1,7 +1,8 @@
 {
 	"geode": "6.1.0",
 	"gd": {
-		"ios": "2.2091"
+		"ios": "2.2091",
+		"win": "2.2091"
 	},
 	"id": "ra2em.gd-color-simplifier",
 	"name": "GD Color Simplifier",

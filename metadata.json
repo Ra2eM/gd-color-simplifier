@@ -1,0 +1,6 @@
+{
+  "name": "GD Color Simplifier",
+  "description": "Interactive web port of the Geometry Dash Geode mod for level editor color inspection and channel simplification.",
+  "request": "Migrated from GitHub repository Ra2eM/gd-color-simplifier",
+  "capabilities": []
+}

@@ -299,7 +299,7 @@ class $modify(ColorSimplifierEditorUI, EditorUI) {
             [this,
              expectedLayer = m_editorLayer,
              initialObjects = selection.objects,
-             masterChannel = plan.masterChannelID,
+             expectedConverted = plan.convertedObjectCount,
              expectedPrimary = plan.supportedPrimaryCount,
              expectedSecondary = plan.supportedSecondaryCount,
              expectedSkippedSlots = plan.skippedSlotCount,
@@ -351,19 +351,20 @@ class $modify(ColorSimplifierEditorUI, EditorUI) {
                     );
                 }
 
-                // 8 & 9. Re-run inspection and planning and verify master channel and counts still match
+                // 8 & 9. Re-run inspection and planning and verify channel 985 and counts still match
                 auto currentPlan = ColorSimplifierManager::planSimplification(
                     currentSelection.objects,
                     currentLevelObjects,
                     m_editorLayer
                 );
                 if (!currentPlan.valid ||
-                    currentPlan.masterChannelID != masterChannel ||
+                    currentPlan.masterChannelID != ColorSimplifierManager::kMasterChannelID ||
+                    currentPlan.convertedObjectCount != expectedConverted ||
                     currentPlan.supportedPrimaryCount != expectedPrimary ||
                     currentPlan.supportedSecondaryCount != expectedSecondary ||
                     currentPlan.skippedSlotCount != expectedSkippedSlots ||
                     currentPlan.unsupportedObjectCount != expectedUnsupportedObjects) {
-                    showSelectionFeedback("Error: Master channel or plan changed since preview. Aborted.", geode::NotificationIcon::Error);
+                    showSelectionFeedback("Error: Master channel 985 status or plan changed since preview. Aborted.", geode::NotificationIcon::Error);
                     return;
                 }
 
@@ -373,18 +374,21 @@ class $modify(ColorSimplifierEditorUI, EditorUI) {
                     mutableSelected.push_back(const_cast<GameObject*>(obj));
                 }
 
-                // 10. Execute
+                // 10. Execute on dedicated white master channel 985
                 bool success = ColorSimplifierManager::executeSimplification(
                     this,
                     m_editorLayer,
                     mutableSelected,
                     currentLevelObjects,
-                    masterChannel
+                    ColorSimplifierManager::kMasterChannelID
                 );
 
                 if (success) {
                     showSelectionFeedback(
-                        "Colors successfully simplified to channel " + std::to_string(masterChannel) + "!",
+                        "Simplified " + std::to_string(expectedConverted) +
+                        " object(s) (P:" + std::to_string(expectedPrimary) +
+                        ", S:" + std::to_string(expectedSecondary) +
+                        ") to white channel 985!",
                         geode::NotificationIcon::Success
                     );
                 } else {

@@ -457,6 +457,7 @@ ObjectColorInspectionReport inspectObjectColors(
 
     ChannelTriggerMap channelTriggers;
     std::vector<GroupTrigger> groupTriggers;
+    std::vector<GroupTrigger> pulseGroupTriggers;
     std::vector<GradientTriggerSnapshot> gradientTriggers;
     bool hasUnresolvedPulseTrigger = false;
     bool hasUnresolvedColorTrigger = false;
@@ -501,7 +502,37 @@ ObjectColorInspectionReport inspectObjectColors(
             channelTriggers[targetColorID].push_back(trigger);
         }
         else if (isPulseTrigger(*object)) {
-            hasUnresolvedPulseTrigger = true;
+            if (effect.m_pulseTargetType == 0) {
+                bool resolvedChannel = false;
+                if (effect.m_targetGroupID > 0) {
+                    channelTriggers[effect.m_targetGroupID].push_back({
+                        .snapshot = snapshotTrigger(effect, effect.m_targetGroupID, true),
+                    });
+                    resolvedChannel = true;
+                }
+                if (effect.m_targetColor > 0 && effect.m_targetColor != effect.m_targetGroupID) {
+                    channelTriggers[effect.m_targetColor].push_back({
+                        .snapshot = snapshotTrigger(effect, effect.m_targetColor, true),
+                    });
+                    resolvedChannel = true;
+                }
+                if (!resolvedChannel) {
+                    hasUnresolvedPulseTrigger = true;
+                }
+            }
+            else if (effect.m_pulseTargetType == 1 && effect.m_targetGroupID > 0) {
+                pulseGroupTriggers.push_back({
+                    {
+                        .triggerObjectID = object->m_objectID,
+                        .targetGroupID = effect.m_targetGroupID,
+                        .opacity = effect.m_opacity,
+                        .duration = effect.m_duration,
+                    }
+                });
+            }
+            else {
+                hasUnresolvedPulseTrigger = true;
+            }
         }
         else if (object->m_objectID == ObjectID::AlphaTrigger ||
             object->m_objectID == ObjectID::InvertColorTrigger) {
@@ -613,8 +644,7 @@ ObjectColorInspectionReport inspectObjectColors(
         if (inspection.maybeNotColorable || inspection.solidColorBlock) {
             addSpecialReason(inspection, "Uses a special or non-colorable object configuration.");
         }
-        if (inspection.customGlowColor || inspection.glowColorUsesLightBackground ||
-            inspection.cannotColorGlow) {
+        if (inspection.customGlowColor || inspection.glowColorUsesLightBackground) {
             addSpecialReason(inspection, "Uses a special glow color configuration.");
         }
         if (inspection.hasCustomChild || inspection.hasAnimatedChild) {
@@ -634,6 +664,20 @@ ObjectColorInspectionReport inspectObjectColors(
         }
         inspectSelectedTrigger(*object, inspection);
         applyGroupTriggers(inspection, groupTriggers);
+        if (inspection.object) {
+            for (auto const& pulseGroup : pulseGroupTriggers) {
+                if (!hasGroup(*inspection.object, pulseGroup.snapshot.targetGroupID)) {
+                    continue;
+                }
+                inspection.relatedGroupTriggers.push_back(pulseGroup.snapshot);
+                addClassification(inspection, ColorClassification::TriggerDependent);
+                addClassification(inspection, ColorClassification::Animated);
+                addSpecialReason(
+                    inspection,
+                    "Color is affected by a group-targeted pulse trigger."
+                );
+            }
+        }
         for (auto const& gradient : gradientTriggers) {
             if (object->m_objectID == gradient.triggerObjectID) {
                 inspection.relatedGradientTriggers.push_back(gradient);

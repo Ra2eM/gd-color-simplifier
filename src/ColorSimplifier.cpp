@@ -1,6 +1,8 @@
 #include "ColorSimplifier.hpp"
 #include "ObjectColorInspector.hpp"
 
+#include <Geode/Enums.hpp>
+#include <Geode/ObjectIDs.hpp>
 #include <Geode/binding/GameObject.hpp>
 #include <Geode/binding/EffectGameObject.hpp>
 #include <Geode/binding/GradientTriggerObject.hpp>
@@ -15,6 +17,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <stdexcept>
@@ -23,6 +26,7 @@
 
 namespace {
 using ClassificationFlags = std::uint16_t;
+
 bool hasClassification(
     ObjectColorInspection const& inspection,
     ColorClassification classification
@@ -32,6 +36,7 @@ bool hasClassification(
         static_cast<ClassificationFlags>(classification)
     ) != 0;
 }
+
 bool isSafeStaticObject(ObjectColorInspection const& inspection) {
     return inspection.safeForFutureSimplification &&
         hasClassification(inspection, ColorClassification::StaticColor) &&
@@ -58,15 +63,13 @@ bool parseStrictInt(char const* str, int& outValue) {
 }
 
 bool isReasonTheoreticallySupportable(std::string const& reason) {
-    // True only for conservative exclusions that could potentially be supported
-    // after verifying exact semantics on real levels (not triggers, player colors,
-    // animated objects, custom blending, gradients, or invalid references).
     return reason.find("pulse trigger") != std::string::npos ||
         reason.find("legacy or area tint trigger") != std::string::npos ||
         reason.find("glow color configuration") != std::string::npos ||
         reason.find("non-standard game object class") != std::string::npos ||
         reason.find("special or non-colorable") != std::string::npos ||
-        reason.find("could not match exact rendered RGB") != std::string::npos;
+        reason.find("WHITE") != std::string::npos ||
+        reason.find("exact rendered RGB") != std::string::npos;
 }
 
 std::string buildUnsafeReason(ObjectColorInspection const& inspection, bool isTrigger) {
@@ -121,10 +124,6 @@ std::string buildFailedCondition(ObjectColorInspection const& inspection, bool i
     }
     return "isSafeStaticObject";
 }
-// Compare actual 8-bit channel colors, not floating-point approximations.
-bool sameChannelRGB(RGBColor const& a, RGBColor const& b) {
-    return ColorSimplifierManager::sameRenderedRGB(a, b);
-}
 
 bool isFiniteRGB(RGBColor const& c) {
     return std::isfinite(c.r) && std::isfinite(c.g) && std::isfinite(c.b);
@@ -132,6 +131,37 @@ bool isFiniteRGB(RGBColor const& c) {
 
 bool isFiniteHSV(HSVColor const& h) {
     return std::isfinite(h.h) && std::isfinite(h.s) && std::isfinite(h.v);
+}
+
+int toByte(float value) {
+    return std::clamp(
+        static_cast<int>(std::lround(std::clamp(value, 0.0f, 1.0f) * 255.0f)),
+        0,
+        255
+    );
+}
+
+int rgbManhattanDistance(RGBColor const& a, RGBColor const& b) {
+    return std::abs(toByte(a.r) - toByte(b.r)) +
+        std::abs(toByte(a.g) - toByte(b.g)) +
+        std::abs(toByte(a.b) - toByte(b.b));
+}
+
+std::string formatRGB255(RGBColor const& c) {
+    return "(" + std::to_string(toByte(c.r)) + ", " +
+        std::to_string(toByte(c.g)) + ", " +
+        std::to_string(toByte(c.b)) + ")";
+}
+
+std::string formatHSV(HSVColor const& h) {
+    auto fmtFloat = [](float v) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.4f", v);
+        return std::string(buf);
+    };
+    return "(h=" + fmtFloat(h.h) +
+        ", s=" + fmtFloat(h.s) + (h.absoluteSaturation ? "+" : "*") +
+        ", v=" + fmtFloat(h.v) + (h.absoluteBrightness ? "+" : "*") + ")";
 }
 
 bool isValidGDModifier(HSVColor const& m) {
@@ -162,10 +192,111 @@ bool isValidGDModifier(HSVColor const& m) {
     return true;
 }
 
-std::optional<SlotModifier> makePreservedModifier(
+bool checkChannelExistsReadOnly(
+    GJEffectManager* effectManager,
+    int colorID,
+    bool* outFoundInDict = nullptr,
+    bool* outFoundInActions = nullptr,
+    std::size_t* outDictCount = nullptr,
+    std::size_t* outActionsCount = nullptr
+) {
+    if (!effectManager || colorID <= 0) {
+        return false;
+    }
+
+    // Check channel existence without calling GJEffectManager::colorExists(int)
+    // (unresolved on iOS arm64 in Geode 6.1.0 / GD 2.2091) and without creating
+    // missing channels. Check m_colorActionDict keys first (handles static
+    // channels whose ColorAction::m_colorID may still be 0), using allKeys() +
+    // typeinfo_cast to avoid CCAssert on key type mismatch.
+    bool foundInDict = false;
+    std::size_t dictCount = 0;
+    if (auto* dict = effectManager->m_colorActionDict) {
+        dictCount = dict->count();
+        if (auto* keys = dict->allKeys()) {
+            unsigned int const keyCount = keys->count();
+            for (unsigned int index = 0; index < keyCount; ++index) {
+                auto* keyObj = keys->objectAtIndex(index);
+                if (auto* intKey = geode::cast::typeinfo_cast<cocos2d::CCInteger*>(keyObj)) {
+                    if (intKey->getValue() == colorID) {
+                        foundInDict = true;
+                        break;
+                    }
+                } else if (auto* strKey = geode::cast::typeinfo_cast<cocos2d::CCString*>(keyObj)) {
+                    int parsed = 0;
+                    if (parseStrictInt(strKey->getCString(), parsed) && parsed == colorID) {
+                        foundInDict = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    bool foundInActions = false;
+    std::size_t actionsCount = 0;
+    if (!foundInDict) {
+        if (auto* colorActions = effectManager->getAllColorActions()) {
+            actionsCount = colorActions->count();
+            unsigned int const count = colorActions->count();
+            for (unsigned int index = 0; index < count; ++index) {
+                auto* action = static_cast<ColorAction*>(colorActions->objectAtIndex(index));
+                if (action && action->m_colorID == colorID) {
+                    foundInActions = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (outFoundInDict) *outFoundInDict = foundInDict;
+    if (outFoundInActions) *outFoundInActions = foundInActions;
+    if (outDictCount) *outDictCount = dictCount;
+    if (outActionsCount) *outActionsCount = actionsCount;
+    return foundInDict || foundInActions;
+}
+
+bool detectChannel985TriggerConflict(
+    std::span<GameObject const* const> levelObjects,
+    std::string& outDetail
+) {
+    constexpr int kID = ColorSimplifierManager::kMasterChannelID;
+    for (auto const* object : levelObjects) {
+        if (!object) {
+            continue;
+        }
+        if (object->m_objectID == ObjectID::GradientTrigger) {
+            auto const& gradient = static_cast<GradientTriggerObject const&>(*object);
+            if (gradient.m_upBottomLeftID == kID ||
+                gradient.m_downBottomRightID == kID ||
+                gradient.m_leftTopLeftID == kID ||
+                gradient.m_rightTopRightID == kID) {
+                outDetail = "Gradient trigger references master channel 985.";
+                return true;
+            }
+        }
+        if (object->m_classType != GameObjectClassType::Effect) {
+            continue;
+        }
+        auto const& effect = static_cast<EffectGameObject const&>(*object);
+        if ((object->m_isColorTrigger || object->m_objectID == ObjectID::ColorTrigger) &&
+            effect.m_targetColor == kID) {
+            outDetail = "Color trigger targets master channel 985.";
+            return true;
+        }
+        if (object->m_objectID == ObjectID::PulseTrigger &&
+            effect.m_pulseTargetType == 0 &&
+            (effect.m_targetGroupID == kID || effect.m_targetColor == kID)) {
+            outDetail = "Pulse trigger targets master channel 985.";
+            return true;
+        }
+    }
+    return false;
+}
+
+WhiteCompensationResult makeWhiteCompensation(
     ColorSlotSnapshot const& slot,
-    RGBColor const& sourceRGB,
-    RGBColor const& masterRGB
+    RGBColor const& sourceRGB
 ) {
     HSVColor originalHSV{
         slot.hsv.hue,
@@ -174,16 +305,15 @@ std::optional<SlotModifier> makePreservedModifier(
         slot.hsv.absoluteSaturation,
         slot.hsv.absoluteBrightness
     };
-    return ColorSimplifierManager::computePreservedModifier(
+    return ColorSimplifierManager::computeWhiteBasedCompensation(
         slot.usesHSV,
         originalHSV,
-        sourceRGB,
-        masterRGB
+        sourceRGB
     );
 }
 
-// Pure reference models used only by unit tests to verify modifier selection
-// without fabricating Geode GameObject instances or calling GameToolbox directly.
+// Pure reference models used ONLY by unit tests to verify white-based inverse
+// compensation without fabricating Geode GameObject instances.
 // Production planning/execution ALWAYS verifies against GameToolbox::transformColor.
 RGBColor softwareTransformAdditive(RGBColor const& baseRGB, HSVColor const& mod) {
     HSVColor hsv = ColorSimplifierManager::rgbToHSV(baseRGB);
@@ -224,7 +354,18 @@ RGBColor softwareTransformRelativeOnly(RGBColor const& baseRGB, HSVColor const& 
     hsv.v = std::clamp(hsv.v * mod.v, 0.0f, 1.0f);
     return ColorSimplifierManager::hsvToRGB(hsv);
 }
+
+// Simulates an integer-quantized GD transform with ±1 truncation drift to test
+// deterministic local refinement around analytical candidates.
+RGBColor softwareTransformTruncated(RGBColor const& baseRGB, HSVColor const& mod) {
+    RGBColor r = softwareTransformAdditive(baseRGB, mod);
+    return {
+        std::floor(std::clamp(r.r, 0.0f, 1.0f) * 255.0f) / 255.0f,
+        std::floor(std::clamp(r.g, 0.0f, 1.0f) * 255.0f) / 255.0f,
+        std::floor(std::clamp(r.b, 0.0f, 1.0f) * 255.0f) / 255.0f
+    };
 }
+} // namespace
 
 float ColorSimplifierManager::normalizeHue(float hue) {
     while (hue < -180.f) hue += 360.f;
@@ -294,9 +435,9 @@ RGBColor ColorSimplifierManager::hsvToRGB(HSVColor const& hsv) {
 
 RGBColor ColorSimplifierManager::applyGDHSV(RGBColor const& baseRGB, HSVColor const& modifier) {
     cocos2d::ccColor3B baseColor{
-        static_cast<GLubyte>(std::clamp(std::lround(baseRGB.r * 255.0f), 0L, 255L)),
-        static_cast<GLubyte>(std::clamp(std::lround(baseRGB.g * 255.0f), 0L, 255L)),
-        static_cast<GLubyte>(std::clamp(std::lround(baseRGB.b * 255.0f), 0L, 255L))
+        static_cast<GLubyte>(toByte(baseRGB.r)),
+        static_cast<GLubyte>(toByte(baseRGB.g)),
+        static_cast<GLubyte>(toByte(baseRGB.b))
     };
     cocos2d::ccHSVValue gdHSV{
         modifier.h,
@@ -313,70 +454,59 @@ RGBColor ColorSimplifierManager::applyGDHSV(RGBColor const& baseRGB, HSVColor co
     };
 }
 
-HSVColor ColorSimplifierManager::calculatePreservedHSV(
-    HSVColor const& originalHSV,
-    RGBColor const& originalChannelRGB,
-    RGBColor const& masterChannelRGB
-) {
-    RGBColor originalRenderedRGB = applyGDHSV(originalChannelRGB, originalHSV);
-    HSVColor renderedHSV = rgbToHSV(originalRenderedRGB);
-    HSVColor masterHSV = rgbToHSV(masterChannelRGB);
-    HSVColor result{};
-    result.h = normalizeHue(renderedHSV.h - masterHSV.h);
-    result.s = renderedHSV.s - masterHSV.s;
-    result.v = renderedHSV.v - masterHSV.v;
-    result.absoluteSaturation = true;
-    result.absoluteBrightness = true;
-    return result;
-}
-
 bool ColorSimplifierManager::sameRenderedRGB(RGBColor const& a, RGBColor const& b) {
     if (!isFiniteRGB(a) || !isFiniteRGB(b)) {
         return false;
     }
-    auto toByte = [](float value) {
-        return std::clamp(
-            static_cast<int>(std::lround(value * 255.0f)),
-            0,
-            255
-        );
-    };
     return toByte(a.r) == toByte(b.r) &&
         toByte(a.g) == toByte(b.g) &&
         toByte(a.b) == toByte(b.b);
 }
 
-bool ColorSimplifierManager::isValidMasterChannelID(int colorID) {
-    // GD custom reusable color channels are 1..999; 1000+ are reserved/built-in
-    // (BG=1000, G1=1001, L=1002, P1=1005, P2=1006, Black=1010, White=1011, etc.).
-    return colorID >= 1 && colorID <= 999;
+bool ColorSimplifierManager::isMasterChannel985(int colorID) {
+    return colorID == kMasterChannelID;
 }
 
-std::optional<SlotModifier> ColorSimplifierManager::computePreservedModifier(
+WhiteCompensationResult ColorSimplifierManager::computeWhiteBasedCompensation(
     bool slotUsesHSV,
     HSVColor const& slotHSV,
-    RGBColor const& sourceRGB,
-    RGBColor const& masterRGB,
+    RGBColor const& sourceChannelRGB,
     ColorTransformFn transformFn
 ) {
-    if (!transformFn || !isFiniteRGB(sourceRGB) || !isFiniteRGB(masterRGB)) {
-        return std::nullopt;
+    WhiteCompensationResult outcome;
+    if (!transformFn || !isFiniteRGB(sourceChannelRGB)) {
+        outcome.failureReason = "Invalid transform function or non-finite source channel RGB.";
+        return outcome;
     }
 
     HSVColor originalHSV{0.0f, 1.0f, 1.0f, false, false};
     if (slotUsesHSV) {
         if (!isFiniteHSV(slotHSV)) {
-            return std::nullopt;
+            outcome.failureReason = "Object slot contains non-finite HSV modifier values.";
+            return outcome;
         }
         originalHSV = slotHSV;
     }
 
-    RGBColor const originalRendered = transformFn(sourceRGB, originalHSV);
+    // Step 1: Compute the object's ACTUAL original rendered RGB.
+    // After this line, sourceChannelRGB is NEVER used as a compensation base.
+    RGBColor const originalRendered = transformFn(sourceChannelRGB, originalHSV);
     if (!isFiniteRGB(originalRendered)) {
-        return std::nullopt;
+        outcome.failureReason = "Original rendered RGB evaluation produced non-finite values.";
+        return outcome;
     }
+    int const tr = toByte(originalRendered.r);
+    int const tg = toByte(originalRendered.g);
+    int const tb = toByte(originalRendered.b);
+    RGBColor const targetRGB{tr / 255.0f, tg / 255.0f, tb / 255.0f};
+    outcome.originalRenderedRGB = targetRGB;
 
-    auto verify = [&](HSVColor candidate, bool usesHSV) -> std::optional<SlotModifier> {
+    int bestDist = std::numeric_limits<int>::max();
+    HSVColor bestCandidate{};
+    RGBColor bestResult{};
+    bool hasBest = false;
+
+    auto tryCandidate = [&](HSVColor candidate, bool usesHSV) -> std::optional<SlotModifier> {
         if (!isFiniteHSV(candidate)) {
             return std::nullopt;
         }
@@ -384,243 +514,300 @@ std::optional<SlotModifier> ColorSimplifierManager::computePreservedModifier(
         if (!isValidGDModifier(candidate)) {
             return std::nullopt;
         }
-        RGBColor const replacementRendered = transformFn(masterRGB, candidate);
-        if (!sameRenderedRGB(replacementRendered, originalRendered)) {
+        RGBColor const rendered = transformFn(kMasterBaseRGB, candidate);
+        if (!isFiniteRGB(rendered)) {
             return std::nullopt;
         }
-        return SlotModifier{candidate, usesHSV};
+        int const dist = rgbManhattanDistance(rendered, targetRGB);
+        if (dist < bestDist) {
+            bestDist = dist;
+            bestCandidate = candidate;
+            bestResult = rendered;
+            hasBest = true;
+        }
+        if (sameRenderedRGB(rendered, targetRGB)) {
+            outcome.modifier = SlotModifier{candidate, usesHSV};
+            outcome.attemptedHSV = candidate;
+            outcome.resultingRenderedRGB = rendered;
+            return outcome.modifier;
+        }
+        return std::nullopt;
     };
 
-    // Fast path: identical source and master channel RGBs preserve the slot's
-    // existing modifier and m_usesHSV flag without introducing drift.
-    if (sameRenderedRGB(sourceRGB, masterRGB)) {
-        if (auto match = verify(originalHSV, slotUsesHSV)) {
-            return match;
+    // Fast path 1: pure white (255, 255, 255) needs no HSV adjustment on channel 985.
+    if (tr == 255 && tg == 255 && tb == 255) {
+        if (tryCandidate({0.0f, 1.0f, 1.0f, false, false}, false)) {
+            return outcome;
         }
     }
 
-    HSVColor const renderedHSV = rgbToHSV(originalRendered);
-    HSVColor const masterHSV = rgbToHSV(masterRGB);
-    float const hueShift = (renderedHSV.s <= 0.00001f)
-        ? 0.0f
-        : normalizeHue(renderedHSV.h - masterHSV.h);
-
-    // 1. Pure black target (brightness zero regardless of hue/saturation).
-    if (renderedHSV.v <= 0.00001f) {
-        if (auto match = verify({0.0f, 1.0f, 0.0f, false, false}, true)) {
-            return match;
+    // Fast path 2: pure black (0, 0, 0).
+    if (tr == 0 && tg == 0 && tb == 0) {
+        if (tryCandidate({0.0f, 1.0f, 0.0f, false, false}, true) ||
+            tryCandidate({0.0f, 0.0f, -1.0f, true, true}, true) ||
+            tryCandidate({0.0f, 0.0f, 0.0f, true, true}, true) ||
+            tryCandidate({0.0f, 0.0f, 0.0f, false, false}, true)) {
+            return outcome;
         }
     }
 
-    // 2. Additive saturation/brightness (matches GD '+' mode: s/v in [-1, 1]).
-    {
-        HSVColor additive{
-            hueShift,
-            renderedHSV.s - masterHSV.s,
-            renderedHSV.v - masterHSV.v,
-            true,
-            true
+    HSVColor const targetHSV = rgbToHSV(targetRGB);
+    float const tH = normalizeHue(targetHSV.h);
+    float const tS = std::clamp(targetHSV.s, 0.0f, 1.0f);
+    float const tV = std::clamp(targetHSV.v, 0.0f, 1.0f);
+
+    // Fast path 3: achromatic grays (R == G == B).
+    if (tr == tg && tg == tb) {
+        if (tryCandidate({0.0f, 0.0f, tV - 1.0f, true, true}, true) ||
+            tryCandidate({0.0f, 1.0f, tV, false, false}, true) ||
+            tryCandidate({0.0f, 0.0f, tV, false, false}, true) ||
+            tryCandidate({0.0f, 0.0f, tV, true, true}, true) ||
+            tryCandidate({0.0f, 0.0f, tV, true, false}, true)) {
+            return outcome;
+        }
+    }
+
+    // Analytical candidates from WHITE (H=0, S=0, V=1) across all GD transform modes.
+    HSVColor const analyticalModes[] = {
+        {tH, tS, tV - 1.0f, true, true},   // GD '+' / '+' (additive sat, additive bright)
+        {tH, tS, tV, true, false},         // GD '+' / '*' (additive sat, relative bright)
+        {tH, tS, tV, true, true},          // Override sat / override bright
+        {tH, tS, tV - 1.0f, false, true},  // Relative sat / additive bright
+        {tH, tS, tV, false, false},        // Relative sat / relative bright
+        {tH, 1.0f, tV, false, false},      // Identity sat / relative bright
+        {tH == 180.0f ? -180.0f : tH, tS, tV - 1.0f, true, true}
+    };
+
+    for (auto const& cand : analyticalModes) {
+        if (tryCandidate(cand, true)) {
+            return outcome;
+        }
+    }
+
+    // Bounded deterministic local refinement around the closest valid candidate
+    // to absorb ±1..2 rounding/truncation differences in GameToolbox::transformColor.
+    if (hasBest) {
+        HSVColor const base = bestCandidate;
+        static constexpr float kHueOffsets[] = {0.0f, -0.5f, 0.5f, -1.0f, 1.0f};
+        static constexpr float kUnitOffsets[] = {
+            0.0f,
+            1.0f / 255.0f,
+            -1.0f / 255.0f,
+            2.0f / 255.0f,
+            -2.0f / 255.0f
         };
-        if (auto match = verify(additive, true)) {
-            return match;
-        }
-    }
-
-    // 3. Relative saturation/brightness (matches GD '*' mode: s/v in [0, 2]).
-    if (masterHSV.v > 0.00001f) {
-        float const relV = renderedHSV.v / masterHSV.v;
-        if (masterHSV.s > 0.00001f) {
-            if (auto match = verify({hueShift, renderedHSV.s / masterHSV.s, relV, false, false}, true)) {
-                return match;
+        for (float dh : kHueOffsets) {
+            for (float ds : kUnitOffsets) {
+                for (float dv : kUnitOffsets) {
+                    if (dh == 0.0f && ds == 0.0f && dv == 0.0f) {
+                        continue;
+                    }
+                    HSVColor refined{
+                        normalizeHue(base.h + dh),
+                        std::clamp(base.s + ds, base.absoluteSaturation ? -1.0f : 0.0f, base.absoluteSaturation ? 1.0f : 2.0f),
+                        std::clamp(base.v + dv, base.absoluteBrightness ? -1.0f : 0.0f, base.absoluteBrightness ? 1.0f : 2.0f),
+                        base.absoluteSaturation,
+                        base.absoluteBrightness
+                    };
+                    if (tryCandidate(refined, true)) {
+                        return outcome;
+                    }
+                }
             }
         }
-        if (renderedHSV.s <= 0.00001f) {
-            if (auto match = verify({0.0f, 0.0f, relV, false, false}, true)) {
-                return match;
-            }
-        }
     }
 
-    // 4. Mixed additive/relative modes.
-    if (masterHSV.v > 0.00001f) {
-        HSVColor mixedAddSat{
-            hueShift,
-            renderedHSV.s - masterHSV.s,
-            renderedHSV.v / masterHSV.v,
-            true,
-            false
-        };
-        if (auto match = verify(mixedAddSat, true)) {
-            return match;
-        }
+    if (hasBest) {
+        outcome.attemptedHSV = bestCandidate;
+        outcome.resultingRenderedRGB = bestResult;
+        outcome.failureReason =
+            "Exact rendered RGB match from WHITE (255, 255, 255) failed: target=" +
+            formatRGB255(targetRGB) + ", got=" + formatRGB255(bestResult) +
+            " with " + formatHSV(bestCandidate) + ".";
+    } else {
+        outcome.failureReason =
+            "No valid GD HSV modifier could transform WHITE (255, 255, 255) into " +
+            formatRGB255(targetRGB) + ".";
     }
-    if (masterHSV.s > 0.00001f) {
-        HSVColor mixedAddVal{
-            hueShift,
-            renderedHSV.s / masterHSV.s,
-            renderedHSV.v - masterHSV.v,
-            false,
-            true
-        };
-        if (auto match = verify(mixedAddVal, true)) {
-            return match;
-        }
-    }
-
-    // 5. Override semantics fallback (accepted ONLY if transformFn confirms
-    //    exact 8-bit rendered RGB equivalence).
-    {
-        HSVColor overrideCand{
-            hueShift,
-            renderedHSV.s,
-            renderedHSV.v,
-            true,
-            true
-        };
-        if (auto match = verify(overrideCand, true)) {
-            return match;
-        }
-    }
-
-    return std::nullopt;
+    return outcome;
 }
 
-std::optional<SlotModifier> ColorSimplifierManager::computePreservedModifier(
+WhiteCompensationResult ColorSimplifierManager::computeWhiteBasedCompensation(
     bool slotUsesHSV,
     HSVColor const& slotHSV,
-    RGBColor const& sourceRGB,
-    RGBColor const& masterRGB
+    RGBColor const& sourceChannelRGB
 ) {
-    return computePreservedModifier(
+    return computeWhiteBasedCompensation(
         slotUsesHSV,
         slotHSV,
-        sourceRGB,
-        masterRGB,
+        sourceChannelRGB,
         &ColorSimplifierManager::applyGDHSV
     );
 }
 
-int ColorSimplifierManager::selectBestMasterChannel(
-    std::span<MasterChannelCandidate const> candidates,
-    MasterChannelDiagnostics* outDiagnostics
+std::optional<SlotModifier> ColorSimplifierManager::computeWhiteBasedModifier(
+    bool slotUsesHSV,
+    HSVColor const& slotHSV,
+    RGBColor const& sourceChannelRGB,
+    ColorTransformFn transformFn
 ) {
-    MasterChannelDiagnostics diag;
-    diag.totalObjects = candidates.size();
+    return computeWhiteBasedCompensation(slotUsesHSV, slotHSV, sourceChannelRGB, transformFn).modifier;
+}
 
-    std::unordered_map<int, std::size_t> validCounts;
-    std::vector<SkippedObjectDiagnostic> rejectionEntries;
+std::optional<SlotModifier> ColorSimplifierManager::computeWhiteBasedModifier(
+    bool slotUsesHSV,
+    HSVColor const& slotHSV,
+    RGBColor const& sourceChannelRGB
+) {
+    return computeWhiteBasedModifier(
+        slotUsesHSV,
+        slotHSV,
+        sourceChannelRGB,
+        &ColorSimplifierManager::applyGDHSV
+    );
+}
 
-    auto inspectSlot = [&](
-        bool present,
-        int colorID,
-        bool resolvable,
-        char const* slotName
-    ) {
-        if (!present) {
-            return;
-        }
-        if (colorID <= 0) {
-            ++diag.invalidChannelSlots;
-            rejectionEntries.push_back({
-                0, 0,
-                slotName[0] == 'p' ? colorID : 0,
-                slotName[0] == 's' ? colorID : 0,
-                slotName,
-                std::string(slotName) + " channel ID " + std::to_string(colorID) + " is invalid (<= 0).",
-                "isValidMasterChannelID(<=0)",
-                false
-            });
-            return;
-        }
-        if (!isValidMasterChannelID(colorID)) {
-            ++diag.reservedChannelSlots;
-            rejectionEntries.push_back({
-                0, 0,
-                slotName[0] == 'p' ? colorID : 0,
-                slotName[0] == 's' ? colorID : 0,
-                slotName,
-                std::string(slotName) + " channel ID " + std::to_string(colorID) + " is reserved/built-in (>= 1000).",
-                "isValidMasterChannelID(>=1000)",
-                false
-            });
-            return;
-        }
-        if (!resolvable) {
-            ++diag.unresolvedChannelSlots;
-            rejectionEntries.push_back({
-                0, 0,
-                slotName[0] == 'p' ? colorID : 0,
-                slotName[0] == 's' ? colorID : 0,
-                slotName,
-                std::string(slotName) + " channel ID " + std::to_string(colorID) + " could not be resolved.",
-                "resolveChannelRGB==nullopt",
-                true
-            });
-            return;
-        }
-        ++diag.validCandidateSlots;
-        ++validCounts[colorID];
-    };
+MasterChannel985Status ColorSimplifierManager::evaluateMasterChannel985(
+    Channel985Snapshot const& snapshot
+) {
+    MasterChannel985Status status;
+    status.exists = snapshot.exists;
+    status.hasTriggerConflict = snapshot.hasTriggerConflict;
+    status.r = snapshot.r;
+    status.g = snapshot.g;
+    status.b = snapshot.b;
+    status.opacity = snapshot.fromOpacity;
+    status.blending = snapshot.blending;
+    status.copyID = snapshot.copyID;
+    status.playerColor = snapshot.playerColor;
 
-    for (auto const& c : candidates) {
-        if (!c.isSafeStaticObject || c.isTrigger) {
-            ++diag.unsafeObjects;
-            std::string const reason = !c.unsafeReason.empty()
-                ? c.unsafeReason
-                : (c.isTrigger ? "Selected object is a trigger." : "Object failed safe static inspection.");
-            rejectionEntries.push_back({
-                0, 0, c.primaryColorID, c.secondaryColorID,
-                "object",
-                reason,
-                c.isTrigger ? "m_isTrigger" : "isSafeStaticObject",
-                isReasonTheoreticallySupportable(reason)
-            });
-            continue;
-        }
-        ++diag.safeObjects;
-        inspectSlot(c.hasPrimary, c.primaryColorID, c.primaryResolvable, "primary");
-        inspectSlot(c.hasSecondary, c.secondaryColorID, c.secondaryResolvable, "secondary");
+    if (snapshot.hasTriggerConflict) {
+        status.valid = false;
+        status.isConflict = true;
+        status.conflictReason = !snapshot.triggerConflictDetail.empty()
+            ? snapshot.triggerConflictDetail
+            : "A level trigger targets dedicated master channel 985.";
+        status.statusMessage =
+            "Master channel 985 conflict: " + status.conflictReason +
+            " Refusing to overwrite existing level behavior.";
+        return status;
     }
 
-    int bestID = 0;
-    std::size_t bestCount = 0;
-    for (auto const& [id, count] : validCounts) {
-        if (count > bestCount || (count == bestCount && (bestID == 0 || id < bestID))) {
-            bestID = id;
-            bestCount = count;
-        }
+    if (!snapshot.exists) {
+        status.valid = true;
+        status.needsInitialization = true;
+        status.isPureWhite = true;
+        status.r = 255;
+        status.g = 255;
+        status.b = 255;
+        status.opacity = 1.0f;
+        status.blending = false;
+        status.copyID = 0;
+        status.playerColor = 0;
+        status.statusMessage =
+            "Master channel 985 is uninitialized and will be initialized to pure white (255, 255, 255).";
+        return status;
     }
 
-    diag.selectedMasterChannelID = bestID;
-    diag.groupedRejectionReasons = groupSkipDiagnostics(rejectionEntries);
+    bool const baseWhite = snapshot.r == 255 && snapshot.g == 255 && snapshot.b == 255;
+    bool const activeWhite = snapshot.activeR == 255 && snapshot.activeG == 255 && snapshot.activeB == 255;
+    bool const fullOpacity = snapshot.fromOpacity >= 0.999f && snapshot.toOpacity >= 0.999f;
+    status.isPureWhite = baseWhite && activeWhite;
 
-    if (bestID == 0) {
-        diag.summary =
-            "No safe static master color channel was found.\n"
-            "Selected: " + std::to_string(diag.totalObjects) +
-            " | Safe: " + std::to_string(diag.safeObjects) +
-            " | Unsafe: " + std::to_string(diag.unsafeObjects) +
-            "\nSlots — Invalid: " + std::to_string(diag.invalidChannelSlots) +
-            " | Reserved(1000+): " + std::to_string(diag.reservedChannelSlots) +
-            " | Unresolved: " + std::to_string(diag.unresolvedChannelSlots);
-        if (!diag.groupedRejectionReasons.empty()) {
-            diag.summary += "\nTop reasons:";
-            std::size_t const shown = std::min<std::size_t>(3, diag.groupedRejectionReasons.size());
-            for (std::size_t i = 0; i < shown; ++i) {
-                auto const& g = diag.groupedRejectionReasons[i];
-                diag.summary += "\n- (" + std::to_string(g.count) + ") " + g.reason;
+    std::vector<std::string> conflicts;
+    if (!baseWhite || !activeWhite) {
+        conflicts.push_back(
+            "color is (" + std::to_string(snapshot.r) + "," +
+            std::to_string(snapshot.g) + "," + std::to_string(snapshot.b) +
+            ") / active (" + std::to_string(snapshot.activeR) + "," +
+            std::to_string(snapshot.activeG) + "," + std::to_string(snapshot.activeB) +
+            ") instead of pure white (255,255,255)"
+        );
+    }
+    if (!fullOpacity) {
+        conflicts.push_back("opacity is less than 1.0");
+    }
+    if (snapshot.blending) {
+        conflicts.push_back("blending is enabled");
+    }
+    if (snapshot.copyID != 0) {
+        conflicts.push_back("copies channel " + std::to_string(snapshot.copyID));
+    }
+    if (snapshot.playerColor != 0) {
+        conflicts.push_back("uses player color " + std::to_string(snapshot.playerColor));
+    }
+
+    if (!conflicts.empty()) {
+        status.valid = false;
+        status.isConflict = true;
+        std::string joined;
+        for (std::size_t i = 0; i < conflicts.size(); ++i) {
+            if (i > 0) joined += "; ";
+            joined += conflicts[i];
+        }
+        status.conflictReason = "Existing channel 985 is incompatible: " + joined + ".";
+        status.statusMessage =
+            "Master channel 985 conflict: " + status.conflictReason +
+            " Refusing to overwrite existing channel definition.";
+        return status;
+    }
+
+    status.valid = true;
+    status.needsInitialization = false;
+    status.statusMessage = "Master channel 985 is ready (pure white 255, 255, 255, opacity 1.0, normal blending).";
+    return status;
+}
+
+MasterChannel985Status ColorSimplifierManager::inspectMasterChannel985(
+    std::span<GameObject const* const> levelObjects,
+    LevelEditorLayer* editorLayer
+) {
+    Channel985Snapshot snapshot;
+    if (!editorLayer || !editorLayer->m_effectManager) {
+        MasterChannel985Status status;
+        status.valid = false;
+        status.isConflict = true;
+        status.conflictReason = "Editor layer or GJEffectManager is unavailable.";
+        status.statusMessage = status.conflictReason;
+        return status;
+    }
+
+    snapshot.hasTriggerConflict = detectChannel985TriggerConflict(
+        levelObjects,
+        snapshot.triggerConflictDetail
+    );
+
+    auto* effectManager = editorLayer->m_effectManager;
+    // Read-only existence check: NEVER creates channel 985 during preview.
+    snapshot.exists = checkChannelExistsReadOnly(effectManager, kMasterChannelID);
+    if (snapshot.exists) {
+        if (auto* action = effectManager->getColorAction(kMasterChannelID)) {
+            auto const activeCol = effectManager->activeColorForIndex(kMasterChannelID);
+            snapshot.r = action->m_fromColor.r;
+            snapshot.g = action->m_fromColor.g;
+            snapshot.b = action->m_fromColor.b;
+            snapshot.activeR = activeCol.r;
+            snapshot.activeG = activeCol.g;
+            snapshot.activeB = activeCol.b;
+            snapshot.fromOpacity = action->m_fromOpacity;
+            snapshot.toOpacity = action->m_toOpacity;
+            snapshot.blending = action->m_blending;
+            snapshot.copyID = action->m_copyID;
+            snapshot.playerColor = action->m_playerColor;
+            // Also require m_toColor to be pure white if it differs from m_fromColor.
+            if (action->m_toColor.r != 255 ||
+                action->m_toColor.g != 255 ||
+                action->m_toColor.b != 255) {
+                snapshot.r = action->m_toColor.r;
+                snapshot.g = action->m_toColor.g;
+                snapshot.b = action->m_toColor.b;
             }
+        } else {
+            snapshot.exists = false;
         }
-    } else {
-        diag.summary =
-            "Selected master channel " + std::to_string(bestID) +
-            " (used by " + std::to_string(bestCount) + " safe static slot(s)).";
     }
 
-    if (outDiagnostics) {
-        *outDiagnostics = std::move(diag);
-    }
-    return bestID;
+    return evaluateMasterChannel985(snapshot);
 }
 
 std::vector<SkipReasonSummary> ColorSimplifierManager::groupSkipDiagnostics(
@@ -665,21 +852,24 @@ std::vector<SkipReasonSummary> ColorSimplifierManager::groupSkipDiagnostics(
 
 ColorSimplificationPlan ColorSimplifierManager::planPureSlots(
     std::span<PureSlotEvaluation const> evaluations,
-    int masterChannelID,
-    std::optional<RGBColor> masterRGB,
+    MasterChannel985Status const& masterStatus,
     ColorTransformFn transformFn
 ) {
     ColorSimplificationPlan plan;
-    plan.masterChannelID = masterChannelID;
+    plan.masterChannelID = kMasterChannelID;
+    plan.masterBaseRGB = kMasterBaseRGB;
+    plan.masterStatus = masterStatus;
 
-    if (!isValidMasterChannelID(masterChannelID)) {
+    if (!masterStatus.valid) {
         plan.valid = false;
-        plan.summaryMessage = "No safe static master color channel was found.";
+        plan.summaryMessage = !masterStatus.statusMessage.empty()
+            ? masterStatus.statusMessage
+            : "Master channel 985 conflict detected.";
         return plan;
     }
-    if (!masterRGB || !isFiniteRGB(*masterRGB) || !transformFn) {
+    if (!transformFn) {
         plan.valid = false;
-        plan.summaryMessage = "Could not resolve the master channel color.";
+        plan.summaryMessage = "Color transformation function is unavailable.";
         return plan;
     }
 
@@ -691,16 +881,20 @@ ColorSimplificationPlan ColorSimplifierManager::planPureSlots(
         HSVColor const& hsv,
         std::optional<RGBColor> const& sourceRGB,
         std::size_t& supportedCounter,
-        char const* slotLabel
+        char const* slotLabel,
+        bool& objectConverted,
+        bool& objectSkippedSlot
     ) {
         if (!present) {
             return;
         }
-        if (colorID == masterChannelID) {
+        // If already on channel 985, it already uses the dedicated white master.
+        if (colorID == kMasterChannelID) {
             return;
         }
         if (colorID <= 0 || !sourceRGB) {
             ++plan.skippedSlotCount;
+            objectSkippedSlot = true;
             std::string const reason = std::string(slotLabel) + " channel " +
                 std::to_string(colorID) + " could not be resolved.";
             if (plan.skipReasons.size() < 8) {
@@ -712,25 +906,32 @@ ColorSimplificationPlan ColorSimplifierManager::planPureSlots(
                 eval.primaryColorID,
                 eval.secondaryColorID,
                 slotLabel,
+                std::nullopt,
+                std::nullopt,
+                std::nullopt,
                 reason,
                 colorID <= 0 ? "invalidChannelID(<=0)" : "resolveChannelRGB==nullopt",
                 colorID > 0
             });
             return;
         }
-        auto modifier = computePreservedModifier(
+
+        auto comp = computeWhiteBasedCompensation(
             usesHSV,
             hsv,
             *sourceRGB,
-            *masterRGB,
             transformFn
         );
-        if (modifier.has_value()) {
+        if (comp.modifier.has_value()) {
             ++supportedCounter;
+            objectConverted = true;
         } else {
             ++plan.skippedSlotCount;
-            std::string const reason = std::string(slotLabel) + " channel " +
-                std::to_string(colorID) + " could not match exact rendered RGB.";
+            ++plan.exactRGBVerificationFailures;
+            objectSkippedSlot = true;
+            std::string const reason = !comp.failureReason.empty()
+                ? (std::string(slotLabel) + " channel " + std::to_string(colorID) + ": " + comp.failureReason)
+                : (std::string(slotLabel) + " channel " + std::to_string(colorID) + " could not match exact rendered RGB from WHITE.");
             if (plan.skipReasons.size() < 8) {
                 plan.skipReasons.push_back(reason);
             }
@@ -740,8 +941,11 @@ ColorSimplificationPlan ColorSimplifierManager::planPureSlots(
                 eval.primaryColorID,
                 eval.secondaryColorID,
                 slotLabel,
+                comp.originalRenderedRGB,
+                comp.attemptedHSV,
+                comp.resultingRenderedRGB,
                 reason,
-                "computePreservedModifier==nullopt",
+                "computeWhiteBasedCompensation==nullopt",
                 true
             });
         }
@@ -750,6 +954,7 @@ ColorSimplificationPlan ColorSimplifierManager::planPureSlots(
     for (auto const& eval : evaluations) {
         if (!eval.isSafeObject || eval.isTrigger) {
             ++plan.unsupportedObjectCount;
+            ++plan.skippedObjectCount;
             std::string const reason = !eval.unsafeReason.empty()
                 ? eval.unsafeReason
                 : (eval.isTrigger ? "Selected object is a trigger." : "Object failed safe static inspection.");
@@ -766,12 +971,17 @@ ColorSimplificationPlan ColorSimplifierManager::planPureSlots(
                 eval.primaryColorID,
                 eval.secondaryColorID,
                 slotLabel,
+                std::nullopt,
+                std::nullopt,
+                std::nullopt,
                 reason,
                 condition,
                 eval.theoreticallySupportable || isReasonTheoreticallySupportable(reason)
             });
             continue;
         }
+        bool objectConverted = false;
+        bool objectSkippedSlot = false;
         evaluateSlot(
             eval,
             eval.hasPrimary,
@@ -780,7 +990,9 @@ ColorSimplificationPlan ColorSimplifierManager::planPureSlots(
             eval.primaryHSV,
             eval.primarySourceRGB,
             plan.supportedPrimaryCount,
-            "Primary"
+            "Primary",
+            objectConverted,
+            objectSkippedSlot
         );
         evaluateSlot(
             eval,
@@ -790,8 +1002,15 @@ ColorSimplificationPlan ColorSimplifierManager::planPureSlots(
             eval.secondaryHSV,
             eval.secondarySourceRGB,
             plan.supportedSecondaryCount,
-            "Secondary"
+            "Secondary",
+            objectConverted,
+            objectSkippedSlot
         );
+        if (objectConverted) {
+            ++plan.convertedObjectCount;
+        } else if (objectSkippedSlot) {
+            ++plan.skippedObjectCount;
+        }
     }
 
     plan.groupedSkipReasons = groupSkipDiagnostics(plan.skippedObjects);
@@ -814,27 +1033,29 @@ ColorSimplificationPlan ColorSimplifierManager::planPureSlots(
     if (totalSlots == 0) {
         plan.valid = false;
         plan.summaryMessage =
-            "No safely convertible color channels were found.\n"
-            "Unsupported objects skipped: " + std::to_string(plan.unsupportedObjectCount) +
-            "\nSlots skipped (exact match impossible): " + std::to_string(plan.skippedSlotCount);
+            "Master Channel: 985 (WHITE 255,255,255)\n"
+            "No safely convertible color slots were found.\n"
+            "Objects converted: 0\n"
+            "Objects skipped: " + std::to_string(plan.skippedObjectCount) +
+            "\nUnsupported objects skipped: " + std::to_string(plan.unsupportedObjectCount) +
+            "\nExact RGB verification failures: " + std::to_string(plan.exactRGBVerificationFailures);
         appendTopReasons(plan.summaryMessage);
-        plan.summaryMessage +=
-            "\nObjects whose exact rendered RGB could not be preserved or that use dynamic behavior were left unchanged.";
         return plan;
     }
 
     plan.valid = true;
     plan.summaryMessage =
-        "Master Channel: " + std::to_string(plan.masterChannelID) +
+        "Master Channel: 985 (WHITE 255,255,255)" +
+        std::string(masterStatus.needsInitialization ? " [will initialize]" : " [ready]") +
+        "\nObjects to convert: " + std::to_string(plan.convertedObjectCount) +
+        "\nObjects skipped: " + std::to_string(plan.skippedObjectCount) +
         "\nPrimary slots to convert: " + std::to_string(plan.supportedPrimaryCount) +
         "\nSecondary slots to convert: " + std::to_string(plan.supportedSecondaryCount) +
-        "\nTotal slots to convert: " + std::to_string(totalSlots) +
-        "\nUnsupported objects skipped: " + std::to_string(plan.unsupportedObjectCount) +
-        "\nSlots skipped (exact match impossible): " + std::to_string(plan.skippedSlotCount);
+        "\nExact RGB verification failures: " + std::to_string(plan.exactRGBVerificationFailures);
     appendTopReasons(plan.summaryMessage);
     plan.summaryMessage +=
-        "\n\nCompatible static channels will be merged using verified HSV compensation.\n"
-        "Original rendered RGB appearance must match exactly.";
+        "\n\nEach converted slot is recomputed from pure white (255,255,255) "
+        "and verified for exact 8-bit RGB equivalence.";
     return plan;
 }
 
@@ -921,52 +1142,18 @@ std::optional<RGBColor> ColorSimplifierManager::resolveChannelRGB(int colorID, L
         return std::nullopt;
     }
 
-    // Check channel existence without calling GJEffectManager::colorExists(int)
-    // (unresolved on iOS arm64 in Geode 6.1.0 / GD 2.2091) and without creating
-    // missing channels. Check m_colorActionDict keys first (handles static
-    // channels whose ColorAction::m_colorID may still be 0), using allKeys() +
-    // typeinfo_cast to avoid CCAssert on key type mismatch.
     bool foundInDict = false;
-    std::size_t dictCount = 0;
-    if (auto* dict = effectManager->m_colorActionDict) {
-        dictCount = dict->count();
-        if (auto* keys = dict->allKeys()) {
-            unsigned int const keyCount = keys->count();
-            for (unsigned int index = 0; index < keyCount; ++index) {
-                auto* keyObj = keys->objectAtIndex(index);
-                if (auto* intKey = geode::cast::typeinfo_cast<cocos2d::CCInteger*>(keyObj)) {
-                    if (intKey->getValue() == colorID) {
-                        foundInDict = true;
-                        break;
-                    }
-                } else if (auto* strKey = geode::cast::typeinfo_cast<cocos2d::CCString*>(keyObj)) {
-                    int parsed = 0;
-                    if (parseStrictInt(strKey->getCString(), parsed) && parsed == colorID) {
-                        foundInDict = true;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
     bool foundInActions = false;
+    std::size_t dictCount = 0;
     std::size_t actionsCount = 0;
-    if (!foundInDict) {
-        if (auto* colorActions = effectManager->getAllColorActions()) {
-            actionsCount = colorActions->count();
-            unsigned int const count = colorActions->count();
-            for (unsigned int index = 0; index < count; ++index) {
-                auto* action = static_cast<ColorAction*>(colorActions->objectAtIndex(index));
-                if (action && action->m_colorID == colorID) {
-                    foundInActions = true;
-                    break;
-                }
-            }
-        }
-    }
-
-    if (!foundInDict && !foundInActions) {
+    if (!checkChannelExistsReadOnly(
+            effectManager,
+            colorID,
+            &foundInDict,
+            &foundInActions,
+            &dictCount,
+            &actionsCount
+        )) {
         geode::log::warn(
             "resolveChannelRGB failed for channel {} (dictCount={}, actionsCount={}, foundInDict={}, foundInActions={}).",
             colorID,
@@ -982,77 +1169,20 @@ std::optional<RGBColor> ColorSimplifierManager::resolveChannelRGB(int colorID, L
     return RGBColor{col.r / 255.0f, col.g / 255.0f, col.b / 255.0f};
 }
 
-int ColorSimplifierManager::findMasterColorChannel(
-    ObjectColorInspectionReport const& report,
-    LevelEditorLayer* editorLayer
-) {
-    return findMasterColorChannel(report, editorLayer, nullptr);
-}
-
-int ColorSimplifierManager::findMasterColorChannel(
-    ObjectColorInspectionReport const& report,
-    LevelEditorLayer* editorLayer,
-    MasterChannelDiagnostics* outDiagnostics
-) {
-    if (!editorLayer || !report.readable || report.invalidReferences != 0) {
-        if (outDiagnostics) {
-            MasterChannelDiagnostics diag;
-            diag.totalObjects = report.objects.size();
-            diag.summary = !editorLayer
-                ? "Editor layer is unavailable."
-                : "Object inspection report was unreadable or contained invalid references.";
-            *outDiagnostics = std::move(diag);
-        }
-        return 0;
-    }
-
-    std::unordered_map<int, bool> resolvabilityCache;
-    auto isResolvable = [&](int id) -> bool {
-        if (!isValidMasterChannelID(id)) {
-            return false;
-        }
-        auto it = resolvabilityCache.find(id);
-        if (it != resolvabilityCache.end()) {
-            return it->second;
-        }
-        bool const ok = resolveChannelRGB(id, editorLayer).has_value();
-        resolvabilityCache.emplace(id, ok);
-        return ok;
-    };
-
-    std::vector<MasterChannelCandidate> candidates;
-    candidates.reserve(report.objects.size());
-    for (auto const& inspection : report.objects) {
-        MasterChannelCandidate c;
-        c.isSafeStaticObject = isSafeStaticObject(inspection) && inspection.object != nullptr;
-        c.isTrigger = inspection.object && inspection.object->m_isTrigger;
-        c.hasPrimary = inspection.primary.present;
-        c.primaryColorID = inspection.primary.effectiveColorID;
-        c.hasSecondary = inspection.secondary.present;
-        c.secondaryColorID = inspection.secondary.effectiveColorID;
-        if (!c.isSafeStaticObject || c.isTrigger) {
-            c.unsafeReason = buildUnsafeReason(inspection, c.isTrigger);
-        } else {
-            c.primaryResolvable = c.hasPrimary && isResolvable(c.primaryColorID);
-            c.secondaryResolvable = c.hasSecondary && isResolvable(c.secondaryColorID);
-        }
-        candidates.push_back(std::move(c));
-    }
-
-    return selectBestMasterChannel(candidates, outDiagnostics);
-}
-
 ColorSimplificationPlan ColorSimplifierManager::planSimplification(
     std::span<GameObject const* const> selectedObjects,
     std::span<GameObject const* const> levelObjects,
     LevelEditorLayer* editorLayer
 ) {
     ColorSimplificationPlan plan;
+    plan.masterChannelID = kMasterChannelID;
+    plan.masterBaseRGB = kMasterBaseRGB;
     if (!editorLayer) {
         plan.valid = false;
         plan.summaryMessage = "Editor layer is unavailable.";
         return plan;
     }
+
     auto report = inspectObjectColors(selectedObjects, levelObjects);
     if (!report.readable || report.invalidReferences != 0) {
         plan.valid = false;
@@ -1060,38 +1190,25 @@ ColorSimplificationPlan ColorSimplifierManager::planSimplification(
         return plan;
     }
 
-    MasterChannelDiagnostics masterDiag;
-    int const masterChannelID = findMasterColorChannel(report, editorLayer, &masterDiag);
-    if (!isValidMasterChannelID(masterChannelID)) {
+    MasterChannel985Status const masterStatus = inspectMasterChannel985(levelObjects, editorLayer);
+    if (!masterStatus.valid) {
         plan.valid = false;
-        plan.masterChannelID = 0;
-        plan.masterDiagnostics = masterDiag;
-        plan.groupedSkipReasons = masterDiag.groupedRejectionReasons;
-        plan.summaryMessage = masterDiag.summary.empty()
-            ? "No safe static master color channel was found."
-            : masterDiag.summary;
-        geode::log::warn("Master channel discovery failed:\n{}", plan.summaryMessage);
-        for (auto const& g : masterDiag.groupedRejectionReasons) {
-            geode::log::warn(
-                "  Master rejection group: count={}, condition={}, supportable={}, reason={}",
-                g.count,
-                g.failedCondition,
-                g.theoreticallySupportable ? "yes" : "no",
-                g.reason
-            );
-        }
-        return plan;
-    }
-    auto masterRGB = resolveChannelRGB(masterChannelID, editorLayer);
-    if (!masterRGB) {
-        plan.valid = false;
-        plan.masterChannelID = masterChannelID;
-        plan.masterDiagnostics = masterDiag;
-        plan.summaryMessage =
-            "Could not resolve master channel " + std::to_string(masterChannelID) + " color.";
+        plan.masterStatus = masterStatus;
+        plan.summaryMessage = masterStatus.statusMessage;
         geode::log::warn("{}", plan.summaryMessage);
         return plan;
     }
+
+    std::unordered_map<int, std::optional<RGBColor>> rgbCache;
+    auto cachedResolve = [&](int id) -> std::optional<RGBColor> {
+        auto it = rgbCache.find(id);
+        if (it != rgbCache.end()) {
+            return it->second;
+        }
+        auto resolved = resolveChannelRGB(id, editorLayer);
+        rgbCache.emplace(id, resolved);
+        return resolved;
+    };
 
     std::vector<PureSlotEvaluation> evaluations;
     evaluations.reserve(report.objects.size());
@@ -1126,8 +1243,8 @@ ColorSimplificationPlan ColorSimplifierManager::planSimplification(
                     inspection.primary.hsv.absoluteSaturation,
                     inspection.primary.hsv.absoluteBrightness
                 };
-                if (eval.primaryColorID != masterChannelID) {
-                    eval.primarySourceRGB = resolveChannelRGB(eval.primaryColorID, editorLayer);
+                if (eval.primaryColorID != kMasterChannelID) {
+                    eval.primarySourceRGB = cachedResolve(eval.primaryColorID);
                 }
             }
             if (hasClassification(inspection, ColorClassification::SecondaryColor) &&
@@ -1143,8 +1260,8 @@ ColorSimplificationPlan ColorSimplifierManager::planSimplification(
                     inspection.secondary.hsv.absoluteSaturation,
                     inspection.secondary.hsv.absoluteBrightness
                 };
-                if (eval.secondaryColorID != masterChannelID) {
-                    eval.secondarySourceRGB = resolveChannelRGB(eval.secondaryColorID, editorLayer);
+                if (eval.secondaryColorID != kMasterChannelID) {
+                    eval.secondarySourceRGB = cachedResolve(eval.secondaryColorID);
                 }
             }
         }
@@ -1153,20 +1270,19 @@ ColorSimplificationPlan ColorSimplifierManager::planSimplification(
 
     plan = planPureSlots(
         evaluations,
-        masterChannelID,
-        masterRGB,
+        masterStatus,
         &ColorSimplifierManager::applyGDHSV
     );
-    plan.masterDiagnostics = std::move(masterDiag);
 
     geode::log::info(
-        "ColorSimplifier plan: master={}, primary={}, secondary={}, unsupportedObjects={}, skippedSlots={}, skippedEntries={}.",
-        plan.masterChannelID,
+        "ColorSimplifier plan: master=985 (WHITE 255,255,255), convertedObjects={}, skippedObjects={}, primary={}, secondary={}, unsupportedObjects={}, skippedSlots={}, exactRGBFailures={}.",
+        plan.convertedObjectCount,
+        plan.skippedObjectCount,
         plan.supportedPrimaryCount,
         plan.supportedSecondaryCount,
         plan.unsupportedObjectCount,
         plan.skippedSlotCount,
-        plan.skippedObjects.size()
+        plan.exactRGBVerificationFailures
     );
     for (auto const& g : plan.groupedSkipReasons) {
         geode::log::info(
@@ -1184,13 +1300,15 @@ ColorSimplificationPlan ColorSimplifierManager::planSimplification(
     for (std::size_t i = 0; i < maxDetailed; ++i) {
         auto const& s = plan.skippedObjects[i];
         geode::log::info(
-            "  Skipped[{}]: objID={}, type={}, primary={}, secondary={}, slot={}, condition={}, supportable={}, reason={}",
+            "  Skipped[{}]: objID={}, type={}, primary={}, secondary={}, slot={}, origRGB={}, calcHSV={}, condition={}, supportable={}, reason={}",
             i,
             s.objectID,
             s.objectType,
             s.primaryColorID,
             s.secondaryColorID,
             s.inspectedSlot,
+            s.originalRenderedRGB ? formatRGB255(*s.originalRenderedRGB) : "n/a",
+            s.calculatedHSV ? formatHSV(*s.calculatedHSV) : "n/a",
             s.failedCondition,
             s.theoreticallySupportable ? "yes" : "no",
             s.reason
@@ -1212,6 +1330,7 @@ struct PendingConversion {
     bool isPrimary = false;
     HSVColor preservedHSV{};
     bool usesHSV = true;
+    RGBColor expectedRenderedRGB{};
 };
 
 bool ColorSimplifierManager::executeSimplification(
@@ -1221,12 +1340,25 @@ bool ColorSimplifierManager::executeSimplification(
     std::span<GameObject const* const> levelObjects,
     int masterChannelID
 ) {
+    // Strictly enforce dedicated master channel 985 — never fall back to another channel.
     if (!editorUI ||
         !editorLayer ||
         editorUI->m_editorLayer != editorLayer ||
-        !isValidMasterChannelID(masterChannelID)) {
+        !isMasterChannel985(masterChannelID)) {
         return false;
     }
+
+    auto* effectManager = editorLayer->m_effectManager;
+    if (!effectManager) {
+        return false;
+    }
+
+    MasterChannel985Status const masterStatus = inspectMasterChannel985(levelObjects, editorLayer);
+    if (!masterStatus.valid) {
+        geode::log::warn("Execution aborted: {}", masterStatus.statusMessage);
+        return false;
+    }
+
     std::vector<GameObject const*> constSelectedObjects;
     constSelectedObjects.reserve(selectedObjects.size());
     for (GameObject* object : selectedObjects) {
@@ -1235,6 +1367,7 @@ bool ColorSimplifierManager::executeSimplification(
         }
         constSelectedObjects.push_back(object);
     }
+
     auto report = inspectObjectColors(
         std::span<GameObject const* const>(
             constSelectedObjects.data(),
@@ -1245,10 +1378,6 @@ bool ColorSimplifierManager::executeSimplification(
     if (!report.readable ||
         report.invalidReferences != 0 ||
         report.objects.size() != selectedObjects.size()) {
-        return false;
-    }
-    auto masterRGB = resolveChannelRGB(masterChannelID, editorLayer);
-    if (!masterRGB) {
         return false;
     }
 
@@ -1270,23 +1399,24 @@ bool ColorSimplifierManager::executeSimplification(
         };
     };
 
-    auto isMergeable = [&](ColorSlotSnapshot const& snapshot) -> std::optional<SlotModifier> {
+    auto buildConversion = [&](ColorSlotSnapshot const& snapshot) -> std::optional<WhiteCompensationResult> {
         if (!snapshot.present ||
-            snapshot.effectiveColorID == masterChannelID ||
+            snapshot.effectiveColorID == kMasterChannelID ||
             snapshot.effectiveColorID <= 0) {
             return std::nullopt;
         }
-        auto sourceRGB = resolveChannelRGB(
-            snapshot.effectiveColorID,
-            editorLayer
-        );
+        auto sourceRGB = resolveChannelRGB(snapshot.effectiveColorID, editorLayer);
         if (!sourceRGB) {
             return std::nullopt;
         }
-        return makePreservedModifier(snapshot, *sourceRGB, *masterRGB);
+        auto comp = makeWhiteCompensation(snapshot, *sourceRGB);
+        if (!comp.modifier.has_value() || !comp.originalRenderedRGB.has_value()) {
+            return std::nullopt;
+        }
+        return comp;
     };
 
-    // PREFLIGHT: no object is modified in this section.
+    // PREFLIGHT: no object and no color channel is modified in this section.
     for (std::size_t i = 0; i < selectedObjects.size(); ++i) {
         GameObject* object = selectedObjects[i];
         auto const& inspection = report.objects[i];
@@ -1304,66 +1434,207 @@ bool ColorSimplifierManager::executeSimplification(
         }
         if (hasClassification(inspection, ColorClassification::PrimaryColor) &&
             object->m_baseColor) {
-            if (auto preserved = isMergeable(inspection.primary)) {
+            if (auto comp = buildConversion(inspection.primary)) {
                 pendingConversions.push_back({
                     object,
                     object->m_baseColor,
                     true,
-                    preserved->hsv,
-                    preserved->usesHSV
+                    comp->modifier->hsv,
+                    comp->modifier->usesHSV,
+                    *comp->originalRenderedRGB
                 });
             }
         }
         if (hasClassification(inspection, ColorClassification::SecondaryColor) &&
             object->m_detailColor) {
-            if (auto preserved = isMergeable(inspection.secondary)) {
+            if (auto comp = buildConversion(inspection.secondary)) {
                 pendingConversions.push_back({
                     object,
                     object->m_detailColor,
                     false,
-                    preserved->hsv,
-                    preserved->usesHSV
+                    comp->modifier->hsv,
+                    comp->modifier->usesHSV,
+                    *comp->originalRenderedRGB
                 });
             }
         }
     }
 
-    // Never report success when nothing was actually changed.
     if (pendingConversions.empty()) {
         return false;
     }
 
-    // COMMIT: update channel ID and verified HSV compensation with full rollback.
-    std::vector<ColorSlotMutation> mutations;
-    mutations.reserve(pendingConversions.size());
-    for (auto const& conversion : pendingConversions) {
-        if (!conversion.object || !conversion.slot) {
+    // Backup & initialize dedicated white master channel 985 if needed.
+    struct Action985Backup {
+        ColorAction* action = nullptr;
+        int colorID = 0;
+        cocos2d::ccColor3B fromColor{255, 255, 255};
+        cocos2d::ccColor3B toColor{255, 255, 255};
+        float fromOpacity = 1.0f;
+        float toOpacity = 1.0f;
+        float currentOpacity = 1.0f;
+        bool blending = false;
+        int playerColor = 0;
+        int copyID = 0;
+    };
+
+    Action985Backup backup985;
+    bool modifiedAction985 = false;
+    auto restoreAction985 = [&]() {
+        if (!modifiedAction985 || !backup985.action) {
+            return;
+        }
+        backup985.action->m_colorID = backup985.colorID;
+        backup985.action->m_fromColor = backup985.fromColor;
+        backup985.action->m_toColor = backup985.toColor;
+        backup985.action->m_fromOpacity = backup985.fromOpacity;
+        backup985.action->m_toOpacity = backup985.toOpacity;
+        backup985.action->m_currentOpacity = backup985.currentOpacity;
+        backup985.action->m_blending = backup985.blending;
+        backup985.action->m_playerColor = backup985.playerColor;
+        backup985.action->m_copyID = backup985.copyID;
+    };
+
+    if (masterStatus.needsInitialization) {
+        auto* action985 = effectManager->getColorAction(kMasterChannelID);
+        if (!action985) {
+            geode::log::error("Could not initialize master channel 985: getColorAction(985) returned null.");
             return false;
         }
+        backup985 = {
+            action985,
+            action985->m_colorID,
+            action985->m_fromColor,
+            action985->m_toColor,
+            action985->m_fromOpacity,
+            action985->m_toOpacity,
+            action985->m_currentOpacity,
+            action985->m_blending,
+            action985->m_playerColor,
+            action985->m_copyID
+        };
+        modifiedAction985 = true;
+        action985->m_colorID = kMasterChannelID;
+        action985->m_fromColor = {255, 255, 255};
+        action985->m_toColor = {255, 255, 255};
+        action985->m_fromOpacity = 1.0f;
+        action985->m_toOpacity = 1.0f;
+        action985->m_currentOpacity = 1.0f;
+        action985->m_blending = false;
+        action985->m_playerColor = 0;
+        action985->m_copyID = 0;
+
+        auto const verifyActive = effectManager->activeColorForIndex(kMasterChannelID);
+        if (action985->m_fromColor.r != 255 || action985->m_fromColor.g != 255 || action985->m_fromColor.b != 255 ||
+            action985->m_toColor.r != 255 || action985->m_toColor.g != 255 || action985->m_toColor.b != 255 ||
+            verifyActive.r != 255 || verifyActive.g != 255 || verifyActive.b != 255) {
+            restoreAction985();
+            geode::log::error("Master channel 985 pure-white verification failed after initialization.");
+            return false;
+        }
+    }
+
+    // Snapshot original slot values before committing so post-commit verification
+    // failure can also roll back cleanly.
+    struct FullSlotBackup {
+        GJSpriteColor* slot = nullptr;
+        int colorID = 0;
+        float opacity = 1.0f;
+        float h = 0.0f;
+        float s = 1.0f;
+        float v = 1.0f;
+        bool absSat = false;
+        bool absVal = false;
+        bool usesHSV = false;
+    };
+    std::vector<FullSlotBackup> fullBackups;
+    fullBackups.reserve(pendingConversions.size());
+    std::vector<ColorSlotMutation> mutations;
+    mutations.reserve(pendingConversions.size());
+
+    for (auto const& conversion : pendingConversions) {
+        if (!conversion.object || !conversion.slot) {
+            restoreAction985();
+            return false;
+        }
+        auto* s = conversion.slot;
+        fullBackups.push_back({
+            s,
+            s->m_colorID,
+            s->m_opacity,
+            s->m_hsv.h,
+            s->m_hsv.s,
+            s->m_hsv.v,
+            s->m_hsv.absoluteSaturation,
+            s->m_hsv.absoluteBrightness,
+            s->m_usesHSV
+        });
         mutations.push_back({
-            makeSlotRef(conversion.slot),
-            masterChannelID,
+            makeSlotRef(s),
+            kMasterChannelID,
             conversion.preservedHSV,
             conversion.usesHSV
         });
     }
-    return executeSlotTransaction(snapshotTargets, mutations);
+
+    if (!executeSlotTransaction(snapshotTargets, mutations)) {
+        restoreAction985();
+        return false;
+    }
+
+    // POST-COMMIT VERIFICATION: confirm every converted slot points to channel 985
+    // and reproduces the exact original 8-bit RGB from pure white (255, 255, 255).
+    for (auto const& conversion : pendingConversions) {
+        auto* s = conversion.slot;
+        HSVColor appliedHSV{
+            s->m_usesHSV ? s->m_hsv.h : 0.0f,
+            s->m_usesHSV ? s->m_hsv.s : 1.0f,
+            s->m_usesHSV ? s->m_hsv.v : 1.0f,
+            s->m_usesHSV ? s->m_hsv.absoluteSaturation : false,
+            s->m_usesHSV ? s->m_hsv.absoluteBrightness : false
+        };
+        RGBColor const afterRGB = applyGDHSV(kMasterBaseRGB, appliedHSV);
+        if (s->m_colorID != kMasterChannelID ||
+            !sameRenderedRGB(afterRGB, conversion.expectedRenderedRGB)) {
+            geode::log::error(
+                "Post-commit verification failed for slot on objID={}: channel={}, expected={}, got={}. Rolling back.",
+                conversion.object->m_objectID,
+                s->m_colorID,
+                formatRGB255(conversion.expectedRenderedRGB),
+                formatRGB255(afterRGB)
+            );
+            for (auto const& b : fullBackups) {
+                b.slot->m_colorID = b.colorID;
+                b.slot->m_opacity = b.opacity;
+                b.slot->m_hsv.h = b.h;
+                b.slot->m_hsv.s = b.s;
+                b.slot->m_hsv.v = b.v;
+                b.slot->m_hsv.absoluteSaturation = b.absSat;
+                b.slot->m_hsv.absoluteBrightness = b.absVal;
+                b.slot->m_usesHSV = b.usesHSV;
+            }
+            restoreAction985();
+            return false;
+        }
+    }
+
+    return true;
 }
 
 // Unit Tests Implementation
 bool ColorSimplifierManager::runAllUnitTests() {
     return testHueWrapping() &&
         testAchromaticHandling() &&
-        testAbsoluteSaturationClamp() &&
         testRGBToHSVConversion() &&
-        testHSVCompensationAdditive() &&
-        testHSVCompensationRelative() &&
-        testHSVCompensationOverride() &&
-        testHSVDisabledAndEnabledSlots() &&
+        testWhiteBasedPrimaryColors() &&
+        testWhiteBasedAchromaticColors() &&
+        testWhiteBasedMultipleColorsInOneBuild() &&
+        testWhiteBasedPrimaryAndSecondarySlots() &&
+        testWhiteBasedWithExistingObjectHSV() &&
+        testWhiteBasedBrightnessAndSaturationExtremes() &&
         testNonReproducibleColorsSkipped() &&
-        testMasterChannelValidation() &&
-        testMasterChannelSelectionAndDiagnostics() &&
-        testPrimarySecondaryAndUnsupportedCounts() &&
+        testMasterChannel985ValidationAndConflict() &&
+        testCopyToNewLevelWithoutSourceChannels() &&
         testLargeSelectionDiagnosticsGrouping() &&
         testTransactionSuccessAndRollback() &&
         testTransactionRollback();
@@ -1392,31 +1663,6 @@ bool ColorSimplifierManager::testAchromaticHandling() {
         std::abs(hw.s) < 0.001f && std::abs(hw.v - 1.0f) < 0.001f;
 }
 
-bool ColorSimplifierManager::testAbsoluteSaturationClamp() {
-    HSVColor hsv{0.f, 2.5f, 1.5f, true, true};
-    RGBColor rgb = hsvToRGB(hsv);
-    RGBColor source{0.2f, 0.8f, 0.4f};
-    RGBColor master{0.8f, 0.2f, 0.2f};
-    HSVColor overSaturated{0.f, 1.5f, 0.0f, true, true};
-    auto compensated = computePreservedModifier(
-        true,
-        overSaturated,
-        source,
-        master,
-        &softwareTransformAdditive
-    );
-    bool const compensatedValid = compensated.has_value() &&
-        isValidGDModifier(compensated->hsv) &&
-        sameRenderedRGB(
-            softwareTransformAdditive(source, overSaturated),
-            softwareTransformAdditive(master, compensated->hsv)
-        );
-    return rgb.r >= 0.0f && rgb.r <= 1.0f &&
-        rgb.g >= 0.0f && rgb.g <= 1.0f &&
-        rgb.b >= 0.0f && rgb.b <= 1.0f &&
-        compensatedValid;
-}
-
 bool ColorSimplifierManager::testRGBToHSVConversion() {
     RGBColor const samples[] = {
         {1.0f, 0.0f, 0.0f},
@@ -1436,256 +1682,270 @@ bool ColorSimplifierManager::testRGBToHSVConversion() {
     return true;
 }
 
-bool ColorSimplifierManager::testHSVCompensationAdditive() {
-    RGBColor source{0.9f, 0.2f, 0.3f};
-    RGBColor master{0.2f, 0.7f, 0.8f};
-    HSVColor origHSV{0.0f, 1.0f, 1.0f, false, false};
-    auto mod = computePreservedModifier(
-        false,
-        origHSV,
-        source,
-        master,
-        &softwareTransformAdditive
-    );
-    if (!mod || !mod->usesHSV || !mod->hsv.absoluteSaturation || !mod->hsv.absoluteBrightness) {
-        return false;
+bool ColorSimplifierManager::testWhiteBasedPrimaryColors() {
+    RGBColor const primaries[] = {
+        {1.0f, 0.0f, 0.0f}, // Red
+        {0.0f, 1.0f, 0.0f}, // Green
+        {0.0f, 0.0f, 1.0f}, // Blue
+        {1.0f, 1.0f, 0.0f}  // Yellow
+    };
+    ColorTransformFn const models[] = {
+        &softwareTransformAdditive,
+        &softwareTransformOverride,
+        &softwareTransformTruncated
+    };
+    for (auto fn : models) {
+        for (auto const& color : primaries) {
+            auto comp = computeWhiteBasedCompensation(false, {}, color, fn);
+            if (!comp.modifier || !comp.modifier->usesHSV) {
+                return false;
+            }
+            RGBColor const fromWhite = fn(kMasterBaseRGB, comp.modifier->hsv);
+            RGBColor const expected = fn(color, {0.0f, 1.0f, 1.0f, false, false});
+            if (!sameRenderedRGB(fromWhite, expected)) {
+                return false;
+            }
+        }
     }
-    RGBColor origRendered = softwareTransformAdditive(source, origHSV);
-    RGBColor newRendered = softwareTransformAdditive(master, mod->hsv);
-    return sameRenderedRGB(origRendered, newRendered);
+    return true;
 }
 
-bool ColorSimplifierManager::testHSVCompensationRelative() {
-    RGBColor source{0.4f, 0.8f, 0.2f};
-    RGBColor master{0.8f, 0.4f, 0.2f};
-    HSVColor origHSV{25.0f, 0.8f, 0.9f, false, false};
-    auto mod = computePreservedModifier(
-        true,
-        origHSV,
-        source,
-        master,
-        &softwareTransformRelativeOnly
-    );
-    if (!mod || !mod->usesHSV || mod->hsv.absoluteSaturation || mod->hsv.absoluteBrightness) {
-        return false;
+bool ColorSimplifierManager::testWhiteBasedAchromaticColors() {
+    RGBColor const grays[] = {
+        {1.0f, 1.0f, 1.0f},          // Pure white
+        {0.0f, 0.0f, 0.0f},          // Pure black
+        {64.0f / 255.0f, 64.0f / 255.0f, 64.0f / 255.0f},
+        {128.0f / 255.0f, 128.0f / 255.0f, 128.0f / 255.0f},
+        {200.0f / 255.0f, 200.0f / 255.0f, 200.0f / 255.0f}
+    };
+    for (auto const& c : grays) {
+        auto comp = computeWhiteBasedCompensation(false, {}, c, &softwareTransformAdditive);
+        if (!comp.modifier) {
+            return false;
+        }
+        RGBColor const rendered = comp.modifier->usesHSV
+            ? softwareTransformAdditive(kMasterBaseRGB, comp.modifier->hsv)
+            : kMasterBaseRGB;
+        if (!sameRenderedRGB(rendered, c)) {
+            return false;
+        }
     }
-    RGBColor origRendered = softwareTransformRelativeOnly(source, origHSV);
-    RGBColor newRendered = softwareTransformRelativeOnly(master, mod->hsv);
-    return sameRenderedRGB(origRendered, newRendered);
+    // Pure white must keep usesHSV == false (identity on channel 985).
+    auto whiteComp = computeWhiteBasedCompensation(false, {}, {1.0f, 1.0f, 1.0f}, &softwareTransformAdditive);
+    return whiteComp.modifier.has_value() && !whiteComp.modifier->usesHSV;
 }
 
-bool ColorSimplifierManager::testHSVCompensationOverride() {
-    RGBColor source{0.1f, 0.3f, 0.9f};
-    RGBColor master{0.9f, 0.7f, 0.2f};
-    HSVColor origHSV{-15.0f, 0.75f, 0.65f, true, true};
-    auto mod = computePreservedModifier(
-        true,
-        origHSV,
-        source,
-        master,
-        &softwareTransformOverride
-    );
-    if (!mod || !mod->usesHSV) {
-        return false;
+bool ColorSimplifierManager::testWhiteBasedMultipleColorsInOneBuild() {
+    RGBColor const palette[] = {
+        {1.0f, 0.0f, 0.0f},             // Red
+        {0.0f, 1.0f, 0.0f},             // Green
+        {0.0f, 0.0f, 1.0f},             // Blue
+        {1.0f, 1.0f, 0.0f},             // Yellow
+        {0.0f, 1.0f, 1.0f},             // Cyan
+        {1.0f, 0.0f, 1.0f},             // Magenta
+        {1.0f, 0.5f, 0.0f},             // Orange
+        {0.5f, 0.5f, 0.5f},             // Gray
+        {0.0f, 0.0f, 0.0f},             // Black
+        {1.0f, 1.0f, 1.0f}              // White
+    };
+    std::vector<PureSlotEvaluation> evals;
+    for (std::size_t i = 0; i < std::size(palette); ++i) {
+        PureSlotEvaluation e;
+        e.isSafeObject = true;
+        e.objectID = static_cast<int>(i + 1);
+        e.hasPrimary = true;
+        e.primaryColorID = static_cast<int>(i + 1);
+        e.primarySourceRGB = palette[i];
+        evals.push_back(std::move(e));
     }
-    RGBColor origRendered = softwareTransformOverride(source, origHSV);
-    RGBColor newRendered = softwareTransformOverride(master, mod->hsv);
-    return sameRenderedRGB(origRendered, newRendered);
+    MasterChannel985Status status = evaluateMasterChannel985({false, false, "", 255, 255, 255, 255, 255, 255, 1.f, 1.f, false, 0, 0});
+    auto plan = planPureSlots(evals, status, &softwareTransformAdditive);
+    return plan.valid &&
+        plan.masterChannelID == 985 &&
+        sameRenderedRGB(plan.masterBaseRGB, kMasterBaseRGB) &&
+        plan.convertedObjectCount == std::size(palette) &&
+        plan.supportedPrimaryCount == std::size(palette) &&
+        plan.skippedObjectCount == 0 &&
+        plan.exactRGBVerificationFailures == 0;
 }
 
-bool ColorSimplifierManager::testHSVDisabledAndEnabledSlots() {
-    RGBColor same{0.3f, 0.6f, 0.9f};
-    // HSV-disabled slot on identical RGB keeps usesHSV == false.
-    auto disabledSame = computePreservedModifier(
-        false,
-        {45.0f, 0.5f, 0.5f, true, true},
-        same,
-        same,
-        &softwareTransformAdditive
-    );
-    if (!disabledSame || disabledSame->usesHSV) {
+bool ColorSimplifierManager::testWhiteBasedPrimaryAndSecondarySlots() {
+    RGBColor const primarySource{1.0f, 0.1f, 0.15f};
+    RGBColor const secondarySource{0.1f, 0.85f, 0.9f};
+    auto pComp = computeWhiteBasedCompensation(false, {}, primarySource, &softwareTransformAdditive);
+    auto sComp = computeWhiteBasedCompensation(false, {}, secondarySource, &softwareTransformAdditive);
+    if (!pComp.modifier || !sComp.modifier) {
         return false;
     }
-    // HSV-enabled slot on different RGB bakes original HSV into target.
-    RGBColor source{0.2f, 0.8f, 0.4f};
-    RGBColor master{0.8f, 0.3f, 0.2f};
-    HSVColor origHSV{60.0f, -0.2f, -0.15f, true, true};
-    auto enabledDiff = computePreservedModifier(
-        true,
-        origHSV,
-        source,
-        master,
-        &softwareTransformAdditive
-    );
-    if (!enabledDiff || !enabledDiff->usesHSV) {
+    RGBColor const pAfter = softwareTransformAdditive(kMasterBaseRGB, pComp.modifier->hsv);
+    RGBColor const sAfter = softwareTransformAdditive(kMasterBaseRGB, sComp.modifier->hsv);
+    // Primary and secondary must stay distinct and match their own originals.
+    return !sameRenderedRGB(pAfter, sAfter) &&
+        sameRenderedRGB(pAfter, primarySource) &&
+        sameRenderedRGB(sAfter, secondarySource);
+}
+
+bool ColorSimplifierManager::testWhiteBasedWithExistingObjectHSV() {
+    RGBColor const sourceChannel{0.9f, 0.25f, 0.2f};
+    HSVColor const existingHSV{115.0f, -0.25f, -0.15f, true, true};
+    RGBColor const expectedRendered = softwareTransformAdditive(sourceChannel, existingHSV);
+    auto comp = computeWhiteBasedCompensation(true, existingHSV, sourceChannel, &softwareTransformAdditive);
+    if (!comp.modifier || !comp.modifier->usesHSV) {
         return false;
     }
-    return sameRenderedRGB(
-        softwareTransformAdditive(source, origHSV),
-        softwareTransformAdditive(master, enabledDiff->hsv)
-    );
+    RGBColor const actualFromWhite = softwareTransformAdditive(kMasterBaseRGB, comp.modifier->hsv);
+    return sameRenderedRGB(actualFromWhite, expectedRendered);
+}
+
+bool ColorSimplifierManager::testWhiteBasedBrightnessAndSaturationExtremes() {
+    int const levels[] = {0, 1, 17, 64, 127, 128, 191, 254, 255};
+    for (int r : levels) {
+        for (int g : levels) {
+            for (int b : {0, 1, 127, 254, 255}) {
+                RGBColor const target{r / 255.0f, g / 255.0f, b / 255.0f};
+                auto comp = computeWhiteBasedCompensation(false, {}, target, &softwareTransformAdditive);
+                if (!comp.modifier) {
+                    return false;
+                }
+                RGBColor const rendered = comp.modifier->usesHSV
+                    ? softwareTransformAdditive(kMasterBaseRGB, comp.modifier->hsv)
+                    : kMasterBaseRGB;
+                if (!sameRenderedRGB(rendered, target)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
 }
 
 bool ColorSimplifierManager::testNonReproducibleColorsSkipped() {
-    // Pure black master cannot reproduce bright red under relative-only scaling.
-    auto blackMaster = computePreservedModifier(
+    // Under relative-only semantics, WHITE (S=0) can never gain saturation to become red.
+    auto redRelOnly = computeWhiteBasedCompensation(
         false,
-        {0.0f, 1.0f, 1.0f, false, false},
+        {},
         {1.0f, 0.0f, 0.0f},
-        {0.0f, 0.0f, 0.0f},
         &softwareTransformRelativeOnly
     );
-    // NaN source color must be rejected.
-    auto nanSource = computePreservedModifier(
+    // NaN source color must be rejected cleanly.
+    auto nanSource = computeWhiteBasedCompensation(
         false,
-        {0.0f, 1.0f, 1.0f, false, false},
+        {},
         {std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f},
-        {0.5f, 0.5f, 0.5f},
         &softwareTransformAdditive
     );
-    // Out-of-range relative saturation (> 2.0) when scaling tiny saturation up.
-    auto outOfRange = computePreservedModifier(
-        false,
-        {0.0f, 1.0f, 1.0f, false, false},
-        {1.0f, 0.0f, 0.0f},
-        {0.5f, 0.45f, 0.45f},
-        &softwareTransformRelativeOnly
-    );
-    return !blackMaster.has_value() && !nanSource.has_value() && !outOfRange.has_value();
+    return !redRelOnly.modifier.has_value() &&
+        redRelOnly.originalRenderedRGB.has_value() &&
+        !redRelOnly.failureReason.empty() &&
+        !nanSource.modifier.has_value() &&
+        !nanSource.failureReason.empty();
 }
 
-bool ColorSimplifierManager::testMasterChannelValidation() {
-    return !isValidMasterChannelID(0) &&
-        !isValidMasterChannelID(-5) &&
-        !isValidMasterChannelID(1000) &&
-        !isValidMasterChannelID(1005) &&
-        !isValidMasterChannelID(1006) &&
-        !isValidMasterChannelID(1010) &&
-        !isValidMasterChannelID(1011) &&
-        isValidMasterChannelID(1) &&
-        isValidMasterChannelID(500) &&
-        isValidMasterChannelID(999);
-}
-
-bool ColorSimplifierManager::testPrimarySecondaryAndUnsupportedCounts() {
-    PureSlotEvaluation evals[] = {
-        // Safe object: primary converts (different RGB), secondary converts (different RGB).
-        {
-            true, false,
-            true, 2, false, {}, RGBColor{0.9f, 0.2f, 0.3f},
-            true, 3, true, {20.0f, 0.9f, 0.8f, false, false}, RGBColor{0.3f, 0.8f, 0.4f},
-            1, 0, "", "", false
-        },
-        // Safe object: primary already on master (not counted), secondary has invalid ref (skipped slot).
-        {
-            true, false,
-            true, 1, false, {}, RGBColor{0.2f, 0.7f, 0.8f},
-            true, -2, false, {}, std::nullopt,
-            2, 0, "", "", false
-        },
-        // Safe object: primary non-reproducible under relative-only (black master).
-        {
-            true, false,
-            true, 4, false, {}, RGBColor{1.0f, 0.0f, 0.0f},
-            false, 0, false, {}, std::nullopt,
-            3, 0, "", "", false
-        },
-        // Unsupported object: skipped as unsupported object.
-        {
-            false, false,
-            true, 2, false, {}, RGBColor{0.9f, 0.2f, 0.3f},
-            false, 0, false, {}, std::nullopt,
-            4, 0, "Object failed safe static inspection.", "isSafeStaticObject", false
-        },
-        // Trigger object: skipped as unsupported object.
-        {
-            true, true,
-            true, 2, false, {}, RGBColor{0.9f, 0.2f, 0.3f},
-            false, 0, false, {}, std::nullopt,
-            5, 7, "Selected object is a trigger.", "m_isTrigger", false
-        }
-    };
-    auto plan = planPureSlots(
-        evals,
-        1,
-        RGBColor{0.0f, 0.0f, 0.0f},
-        &softwareTransformRelativeOnly
-    );
-    // Against black master under relative-only:
-    // eval 0: primary non-reproducible (skip), secondary non-reproducible (skip)
-    // eval 1: primary already master (ignore), secondary invalid ref (skip)
-    // eval 2: primary non-reproducible (skip)
-    // eval 3 & 4: unsupported objects (2)
-    bool const blackPlanOk = !plan.valid &&
-        plan.supportedPrimaryCount == 0 &&
-        plan.supportedSecondaryCount == 0 &&
-        plan.skippedSlotCount == 4 &&
-        plan.unsupportedObjectCount == 2;
-
-    auto okPlan = planPureSlots(
-        evals,
-        1,
-        RGBColor{0.5f, 0.6f, 0.7f},
-        &softwareTransformAdditive
-    );
-    // Against {0.5,0.6,0.7} under additive:
-    // eval 0: primary + secondary convert (1, 1)
-    // eval 1: primary already master, secondary invalid ref (skip)
-    // eval 2: primary converts (1)
-    // eval 3 & 4: unsupported objects (2)
-    bool const okPlanMatches = okPlan.valid &&
-        okPlan.masterChannelID == 1 &&
-        okPlan.supportedPrimaryCount == 2 &&
-        okPlan.supportedSecondaryCount == 1 &&
-        okPlan.skippedSlotCount == 1 &&
-        okPlan.unsupportedObjectCount == 2 &&
-        okPlan.unsupportedCount == 3;
-    return blackPlanOk && okPlanMatches;
-}
-
-bool ColorSimplifierManager::testMasterChannelSelectionAndDiagnostics() {
-    // 1. Empty selection
-    MasterChannelDiagnostics emptyDiag;
-    if (selectBestMasterChannel({}, &emptyDiag) != 0 || emptyDiag.totalObjects != 0) {
+bool ColorSimplifierManager::testMasterChannel985ValidationAndConflict() {
+    if (!isMasterChannel985(985) || isMasterChannel985(1) || isMasterChannel985(984) || isMasterChannel985(1000)) {
         return false;
     }
 
-    // 2. Only unsafe/reserved/invalid/unresolved candidates
-    MasterChannelCandidate noneValid[] = {
-        {false, false, true, 1, true, false, 0, false, "Uses a special glow color configuration."},
-        {true, true, true, 2, true, false, 0, false, ""},
-        {true, false, true, 1004, true, true, 1011, true, ""},
-        {true, false, true, 0, false, true, -3, false, ""},
-        {true, false, true, 7, false, false, 0, false, ""}
-    };
-    MasterChannelDiagnostics noneDiag;
-    bool const noneOk = selectBestMasterChannel(noneValid, &noneDiag) == 0 &&
-        noneDiag.totalObjects == 5 &&
-        noneDiag.safeObjects == 3 &&
-        noneDiag.unsafeObjects == 2 &&
-        noneDiag.reservedChannelSlots == 2 &&
-        noneDiag.invalidChannelSlots == 2 &&
-        noneDiag.unresolvedChannelSlots == 1 &&
-        !noneDiag.groupedRejectionReasons.empty() &&
-        noneDiag.summary.find("No safe static master color channel") != std::string::npos;
+    // 1. Uninitialized channel 985 with no triggers -> valid & needsInitialization.
+    auto uninit = evaluateMasterChannel985({false, false, "", 255, 255, 255, 255, 255, 255, 1.f, 1.f, false, 0, 0});
+    if (!uninit.valid || !uninit.needsInitialization || uninit.isConflict) {
+        return false;
+    }
 
-    // 3. Multiple valid candidates: pick most-used (channel 5 used 3x > channel 2 used 2x)
-    MasterChannelCandidate multiValid[] = {
-        {true, false, true, 2, true, true, 5, true, ""},
-        {true, false, true, 5, true, false, 0, false, ""},
-        {true, false, true, 2, true, true, 5, true, ""}
-    };
-    MasterChannelDiagnostics multiDiag;
-    bool const pickMostUsed = selectBestMasterChannel(multiValid, &multiDiag) == 5 &&
-        multiDiag.validCandidateSlots == 5;
+    // 2. Existing pure white channel 985 -> valid & ready.
+    auto ready = evaluateMasterChannel985({true, false, "", 255, 255, 255, 255, 255, 255, 1.f, 1.f, false, 0, 0});
+    if (!ready.valid || ready.needsInitialization || ready.isConflict) {
+        return false;
+    }
 
-    // 4. Tie-breaker: lowest valid channel ID (channel 3 == channel 9 -> pick 3)
-    MasterChannelCandidate tieValid[] = {
-        {true, false, true, 9, true, true, 3, true, ""}
-    };
-    bool const tieOk = selectBestMasterChannel(tieValid, nullptr) == 3;
+    // 3. Existing non-white channel 985 -> explicit conflict.
+    auto nonWhite = evaluateMasterChannel985({true, false, "", 255, 0, 0, 255, 0, 0, 1.f, 1.f, false, 0, 0});
+    if (nonWhite.valid || !nonWhite.isConflict || nonWhite.conflictReason.empty()) {
+        return false;
+    }
 
-    return noneOk && pickMostUsed && tieOk;
+    // 4. Existing blending channel 985 -> explicit conflict.
+    auto blending = evaluateMasterChannel985({true, false, "", 255, 255, 255, 255, 255, 255, 1.f, 1.f, true, 0, 0});
+    if (blending.valid || !blending.isConflict) {
+        return false;
+    }
+
+    // 5. Existing copyID channel 985 -> explicit conflict.
+    auto copying = evaluateMasterChannel985({true, false, "", 255, 255, 255, 255, 255, 255, 1.f, 1.f, false, 3, 0});
+    if (copying.valid || !copying.isConflict) {
+        return false;
+    }
+
+    // 6. Existing player color channel 985 -> explicit conflict.
+    auto player = evaluateMasterChannel985({true, false, "", 255, 255, 255, 255, 255, 255, 1.f, 1.f, false, 0, 1});
+    if (player.valid || !player.isConflict) {
+        return false;
+    }
+
+    // 7. Existing reduced opacity channel 985 -> explicit conflict.
+    auto lowOpacity = evaluateMasterChannel985({true, false, "", 255, 255, 255, 255, 255, 255, 0.5f, 1.f, false, 0, 0});
+    if (lowOpacity.valid || !lowOpacity.isConflict) {
+        return false;
+    }
+
+    // 8. Trigger targeting channel 985 -> explicit conflict.
+    auto triggerConflict = evaluateMasterChannel985({false, true, "Color trigger targets master channel 985.", 255, 255, 255, 255, 255, 255, 1.f, 1.f, false, 0, 0});
+    return !triggerConflict.valid && triggerConflict.isConflict && triggerConflict.hasTriggerConflict;
+}
+
+bool ColorSimplifierManager::testCopyToNewLevelWithoutSourceChannels() {
+    // Source level has 5 distinct custom channels (1..5).
+    std::unordered_map<int, RGBColor> const sourceLevelChannels = {
+        {1, {1.0f, 0.0f, 0.0f}},
+        {2, {0.0f, 0.8f, 0.2f}},
+        {3, {0.1f, 0.4f, 1.0f}},
+        {4, {1.0f, 0.9f, 0.1f}},
+        {5, {0.45f, 0.45f, 0.45f}}
+    };
+
+    struct CopiedSlot {
+        int channelID;
+        bool usesHSV;
+        HSVColor hsv;
+        RGBColor expectedOriginalRendered;
+    };
+
+    std::vector<CopiedSlot> simplifiedBuild;
+    for (auto const& [chanID, rgb] : sourceLevelChannels) {
+        HSVColor const origHSV{30.0f, -0.1f, -0.05f, true, true};
+        RGBColor const origRendered = softwareTransformAdditive(rgb, origHSV);
+        auto comp = computeWhiteBasedCompensation(true, origHSV, rgb, &softwareTransformAdditive);
+        if (!comp.modifier) {
+            return false;
+        }
+        simplifiedBuild.push_back({
+            kMasterChannelID,
+            comp.modifier->usesHSV,
+            comp.modifier->hsv,
+            origRendered
+        });
+    }
+
+    // Destination level has NONE of source channels 1..5 — only default white channel 985!
+    std::unordered_map<int, RGBColor> const destinationLevelChannels = {
+        {985, {1.0f, 1.0f, 1.0f}}
+    };
+    for (auto const& slot : simplifiedBuild) {
+        if (slot.channelID != 985) {
+            return false;
+        }
+        auto it = destinationLevelChannels.find(slot.channelID);
+        if (it == destinationLevelChannels.end()) {
+            return false;
+        }
+        RGBColor const destRendered = slot.usesHSV
+            ? softwareTransformAdditive(it->second, slot.hsv)
+            : it->second;
+        if (!sameRenderedRGB(destRendered, slot.expectedOriginalRendered)) {
+            return false;
+        }
+    }
+    return simplifiedBuild.size() == sourceLevelChannels.size();
 }
 
 bool ColorSimplifierManager::testLargeSelectionDiagnosticsGrouping() {
@@ -1698,7 +1958,7 @@ bool ColorSimplifierManager::testLargeSelectionDiagnosticsGrouping() {
         e.objectType = 0;
         e.hasPrimary = true;
         e.primaryColorID = 1004;
-        e.unsafeReason = "Level contains a pulse trigger whose target semantics are unresolved.";
+        e.unsafeReason = "Level contains a legacy or area tint trigger with unresolved targeting.";
         e.failedCondition = "ColorClassification::TriggerDependent";
         e.theoreticallySupportable = true;
         evals.push_back(std::move(e));
@@ -1724,9 +1984,13 @@ bool ColorSimplifierManager::testLargeSelectionDiagnosticsGrouping() {
         evals.push_back(std::move(e));
     }
 
-    auto plan = planPureSlots(evals, 1, RGBColor{0.2f, 0.7f, 0.8f}, &softwareTransformAdditive);
+    MasterChannel985Status status = evaluateMasterChannel985({false, false, "", 255, 255, 255, 255, 255, 255, 1.f, 1.f, false, 0, 0});
+    auto plan = planPureSlots(evals, status, &softwareTransformAdditive);
     return plan.valid &&
+        plan.masterChannelID == 985 &&
+        plan.convertedObjectCount == 126 &&
         plan.supportedPrimaryCount == 126 &&
+        plan.skippedObjectCount == 94 &&
         plan.unsupportedObjectCount == 94 &&
         plan.skippedObjects.size() == 94 &&
         plan.groupedSkipReasons.size() == 2 &&
@@ -1734,6 +1998,7 @@ bool ColorSimplifierManager::testLargeSelectionDiagnosticsGrouping() {
         plan.groupedSkipReasons[0].theoreticallySupportable &&
         plan.groupedSkipReasons[1].count == 20 &&
         !plan.groupedSkipReasons[1].theoreticallySupportable &&
+        plan.summaryMessage.find("985") != std::string::npos &&
         plan.summaryMessage.find("(74)") != std::string::npos;
 }
 
@@ -1754,20 +2019,19 @@ bool ColorSimplifierManager::testTransactionSuccessAndRollback() {
 
     FakeSlot slot{4, 0.65f, 0.0f, 1.0f, 1.0f, false, false, false};
     ColorSlotRef targets[] = {slot.ref()};
-    // Empty mutations must fail safely without modifying anything.
     if (executeSlotTransaction(targets, {})) {
         return false;
     }
     ColorSlotMutation validMutations[] = {
-        {slot.ref(), 1, {45.0f, -0.25f, 0.1f, true, true}, true}
+        {slot.ref(), kMasterChannelID, {0.0f, 1.0f, 0.0f, true, true}, true}
     };
     bool const ok = executeSlotTransaction(targets, validMutations);
     return ok &&
-        slot.colorID == 1 &&
+        slot.colorID == 985 &&
         std::abs(slot.opacity - 0.65f) < 0.0001f &&
-        std::abs(slot.h - 45.0f) < 0.0001f &&
-        std::abs(slot.s - (-0.25f)) < 0.0001f &&
-        std::abs(slot.v - 0.1f) < 0.0001f &&
+        std::abs(slot.h - 0.0f) < 0.0001f &&
+        std::abs(slot.s - 1.0f) < 0.0001f &&
+        std::abs(slot.v - 0.0f) < 0.0001f &&
         slot.absSat == true &&
         slot.absVal == true &&
         slot.usesHSV == true;
@@ -1791,8 +2055,8 @@ bool ColorSimplifierManager::testTransactionRollback() {
     FakeSlot first{7, 0.75f, 12.5f, 0.6f, 0.8f, false, true, false};
     ColorSlotRef targets[] = {first.ref()};
     ColorSlotMutation failingMutations[] = {
-        {first.ref(), 1, {-30.0f, 0.25f, -0.1f, true, true}, true},
-        {{}, 1, {0.0f, 1.0f, 1.0f, false, false}, true} // simulated failure mid-commit
+        {first.ref(), kMasterChannelID, {-30.0f, 0.8f, -0.1f, true, true}, true},
+        {{}, kMasterChannelID, {0.0f, 1.0f, 1.0f, false, false}, true}
     };
 
     bool const result = executeSlotTransaction(targets, failingMutations);

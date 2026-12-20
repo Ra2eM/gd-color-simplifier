@@ -612,7 +612,26 @@ std::optional<RGBColor> ColorSimplifierManager::resolveChannelRGB(int colorID, L
         return std::nullopt;
     }
     auto* effectManager = editorLayer->m_effectManager;
-    if (!effectManager || !effectManager->colorExists(colorID)) {
+    if (!effectManager) {
+        return std::nullopt;
+    }
+    // Avoid GJEffectManager::colorExists(int), which is unresolved on iOS arm64
+    // in Geode 6.1.0 / GD 2.2091. Check existing actions via getAllColorActions(),
+    // which is bound on both Windows and iOS and does not create missing channels.
+    auto* colorActions = effectManager->getAllColorActions();
+    if (!colorActions) {
+        return std::nullopt;
+    }
+    bool channelExists = false;
+    unsigned int const count = colorActions->count();
+    for (unsigned int index = 0; index < count; ++index) {
+        auto* action = static_cast<ColorAction*>(colorActions->objectAtIndex(index));
+        if (action && action->m_colorID == colorID) {
+            channelExists = true;
+            break;
+        }
+    }
+    if (!channelExists) {
         return std::nullopt;
     }
     auto const col = effectManager->activeColorForIndex(colorID);

@@ -1,7 +1,8 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/EditorUI.hpp>
 #include <Geode/ui/Notification.hpp>
-#include <Geode/ui/FLAlertLayer.hpp>
+#include <Geode/binding/FLAlertLayer.hpp>
+#include <Geode/ui/Popup.hpp>
 
 #include "EditorSelection.hpp"
 #include "ObjectColorInspector.hpp"
@@ -207,25 +208,27 @@ class $modify(ColorSimplifierEditorUI, EditorUI) {
         }
 
         // Show preview dialog with Confirm / Cancel options
-        FLAlertLayer::create(
+        geode::createQuickPopup(
             "Simplify Colors Preview",
             plan.summaryMessage,
             "Cancel",
             "Confirm",
             [this,
+             expectedLayer = m_editorLayer,
              initialObjects = selection.objects,
              masterChannel = plan.masterChannelID,
              expectedPrimary = plan.supportedPrimaryCount,
              expectedSecondary = plan.supportedSecondaryCount,
              expectedSkippedSlots = plan.skippedSlotCount,
-             expectedUnsupportedObjects = plan.unsupportedObjectCount](bool confirmed) {
+             expectedUnsupportedObjects = plan.unsupportedObjectCount](FLAlertLayer*, bool confirmed) {
                 if (!confirmed) {
                     showSelectionFeedback("Color simplification cancelled.", geode::NotificationIcon::Info);
                     return;
                 }
 
                 // 1 & 2. Confirm editor and active layer still exist
-                if (!m_editorLayer || m_editorLayer != LevelEditorLayer::get()) {
+                auto* activeLayer = LevelEditorLayer::get();
+                if (!activeLayer || activeLayer != expectedLayer || m_editorLayer != activeLayer) {
                     showSelectionFeedback("Error: Active level editor layer changed or unavailable.", geode::NotificationIcon::Error);
                     return;
                 }
@@ -251,24 +254,24 @@ class $modify(ColorSimplifierEditorUI, EditorUI) {
                     return;
                 }
 
-                auto* editorObjects = m_editorLayer->getAllObjects();
-                if (!editorObjects) {
+                auto* currentEditorObjects = m_editorLayer->getAllObjects();
+                if (!currentEditorObjects) {
                     showSelectionFeedback("Error: Level editor objects unavailable.", geode::NotificationIcon::Error);
                     return;
                 }
 
-                std::vector<GameObject const*> levelObjects;
-                levelObjects.reserve(editorObjects->count());
-                for (unsigned int index = 0; index < editorObjects->count(); ++index) {
-                    levelObjects.push_back(
-                        static_cast<GameObject const*>(editorObjects->objectAtIndex(index))
+                std::vector<GameObject const*> currentLevelObjects;
+                currentLevelObjects.reserve(currentEditorObjects->count());
+                for (unsigned int index = 0; index < currentEditorObjects->count(); ++index) {
+                    currentLevelObjects.push_back(
+                        static_cast<GameObject const*>(currentEditorObjects->objectAtIndex(index))
                     );
                 }
 
                 // 8 & 9. Re-run inspection and planning and verify master channel and counts still match
                 auto currentPlan = ColorSimplifierManager::planSimplification(
                     currentSelection.objects,
-                    levelObjects,
+                    currentLevelObjects,
                     m_editorLayer
                 );
                 if (!currentPlan.valid ||
@@ -292,7 +295,7 @@ class $modify(ColorSimplifierEditorUI, EditorUI) {
                     this,
                     m_editorLayer,
                     mutableSelected,
-                    levelObjects,
+                    currentLevelObjects,
                     masterChannel
                 );
 
@@ -308,6 +311,6 @@ class $modify(ColorSimplifierEditorUI, EditorUI) {
                     );
                 }
             }
-        )->show();
+        );
     }
 };

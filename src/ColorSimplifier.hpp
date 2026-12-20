@@ -9,6 +9,20 @@ class GameObject;
 class LevelEditorLayer;
 class EditorUI;
 
+struct RGBColor {
+    float r = 1.0f; // 0.0 - 1.0
+    float g = 1.0f;
+    float b = 1.0f;
+};
+
+struct HSVColor {
+    float h = 0.0f; // -180.0 to 180.0 or 0 - 360
+    float s = 1.0f; // 0.0 - 2.0 (Geode range)
+    float v = 1.0f; // 0.0 - 2.0 (Geode range)
+    bool absoluteSaturation = false;
+    bool absoluteBrightness = false;
+};
+
 struct ColorSimplificationPlan {
     bool valid = false;
     int masterChannelID = 0;
@@ -27,22 +41,36 @@ struct ObjectColorSnapshotRecord {
     float secondaryOpacity = 1.f;
     bool hasPrimary = false;
     bool hasSecondary = false;
-    // HSV and blend states
     float primaryHue = 0.f;
     float primarySat = 1.f;
     float primaryVal = 1.f;
     bool primaryAbsSat = false;
     bool primaryAbsVal = false;
     bool primaryUsesHSV = false;
+    float secondaryHue = 0.f;
+    float secondarySat = 1.f;
+    float secondaryVal = 1.f;
+    bool secondaryAbsSat = false;
+    bool secondaryAbsVal = false;
+    bool secondaryUsesHSV = false;
 };
 
 class ColorSimplifierManager {
 public:
+    // Core Mathematical Color Conversion & Preservation
+    static HSVColor rgbToHSV(RGBColor const& rgb);
+    static RGBColor hsvToRGB(HSVColor const& hsv);
+    static float normalizeHue(float hue);
+    static HSVColor calculateSimplifiedHSV(HSVColor const& originalHSV, RGBColor const& baseChannelRGB, RGBColor const& targetRGB);
+
+    // Master Channel Discovery & Planning
     static int findMasterColorChannel(std::span<GameObject const* const> levelObjects);
     static ColorSimplificationPlan planSimplification(
         std::span<GameObject const* const> selectedObjects,
         std::span<GameObject const* const> levelObjects
     );
+
+    // Transaction & Rollback Execution
     static bool executeSimplification(
         EditorUI* editorUI,
         LevelEditorLayer* editorLayer,
@@ -50,9 +78,12 @@ public:
         std::span<GameObject const* const> levelObjects,
         int masterChannelID
     );
-    
-    // Unit test helpers
+
+    // Comprehensive Unit Tests
+    static bool runAllUnitTests();
     static bool testHueWrapping();
+    static bool testAchromaticHandling();
     static bool testAbsoluteSaturationClamp();
+    static bool testRGBToHSVConversion();
     static bool testMasterChannelDiscovery();
 };

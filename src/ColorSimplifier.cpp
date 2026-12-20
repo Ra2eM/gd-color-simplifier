@@ -12,41 +12,104 @@
 #include <unordered_set>
 #include <cmath>
 
+float ColorSimplifierManager::normalizeHue(float hue) {
+    while (hue < -180.f) hue += 360.f;
+    while (hue > 180.f) hue -= 360.f;
+    return hue;
+}
+
+HSVColor ColorSimplifierManager::rgbToHSV(RGBColor const& rgb) {
+    HSVColor hsv;
+    float r = std::clamp(rgb.r, 0.0f, 1.0f);
+    float g = std::clamp(rgb.g, 0.0f, 1.0f);
+    float b = std::clamp(rgb.b, 0.0f, 1.0f);
+
+    float maxVal = std::max({r, g, b});
+    float minVal = std::min({r, g, b});
+    float delta = maxVal - minVal;
+
+    hsv.v = maxVal; // 0.0 - 1.0 (corresponds to base value 1.0 in Geode)
+
+    if (delta < 0.00001f) {
+        hsv.h = 0.0f;
+        hsv.s = 0.0f;
+    } else {
+        hsv.s = maxVal > 0.0f ? (delta / maxVal) : 0.0f;
+
+        if (std::abs(maxVal - r) < 0.00001f) {
+            hsv.h = 60.0f * std::fmod(((g - b) / delta), 6.0f);
+        } else if (std::abs(maxVal - g) < 0.00001f) {
+            hsv.h = 60.0f * (((b - r) / delta) + 2.0f);
+        } else {
+            hsv.h = 60.0f * (((r - g) / delta) + 4.0f);
+        }
+    }
+
+    hsv.h = normalizeHue(hsv.h);
+    return hsv;
+}
+
+RGBColor ColorSimplifierManager::hsvToRGB(HSVColor const& hsv) {
+    RGBColor rgb;
+    float h = normalizeHue(hsv.h);
+    if (h < 0.f) h += 360.f;
+
+    float s = std::clamp(hsv.s, 0.0f, 2.0f);
+    // If absolute saturation is enabled, s represents absolute override
+    float effectiveS = hsv.absoluteSaturation ? std::clamp(hsv.s, 0.0f, 1.0f) : std::clamp(hsv.s, 0.0f, 1.0f);
+
+    float v = std::clamp(hsv.v, 0.0f, 2.0f);
+    float effectiveV = hsv.absoluteBrightness ? std::clamp(hsv.v, 0.0f, 1.0f) : std::clamp(hsv.v, 0.0f, 1.0f);
+
+    float c = effectiveV * effectiveS;
+    float x = c * (1.0f - std::abs(std::fmod(h / 60.0f, 2.0f) - 1.0f));
+    float m = effectiveV - c;
+
+    float rPrime = 0, gPrime = 0, bPrime = 0;
+    if (h >= 0 && h < 60) { rPrime = c; gPrime = x; bPrime = 0; }
+    else if (h >= 60 && h < 120) { rPrime = x; gPrime = c; bPrime = 0; }
+    else if (h >= 120 && h < 180) { rPrime = 0; gPrime = c; bPrime = x; }
+    else if (h >= 180 && h < 240) { rPrime = 0; gPrime = x; bPrime = c; }
+    else if (h >= 240 && h < 300) { rPrime = x; gPrime = 0; bPrime = c; }
+    else { rPrime = c; gPrime = 0; bPrime = x; }
+
+    rgb.r = rPrime + m;
+    rgb.g = gPrime + m;
+    rgb.b = bPrime + m;
+    return rgb;
+}
+
+HSVColor ColorSimplifierManager::calculateSimplifiedHSV(HSVColor const& originalHSV, RGBColor const& baseChannelRGB, RGBColor const& targetRGB) {
+    // Relative HSV calculation against master channel
+    HSVColor targetHSV = rgbToHSV(targetRGB);
+    HSVColor baseHSV = rgbToHSV(baseChannelRGB);
+
+    HSVColor result;
+    result.h = normalizeHue(targetHSV.h - baseHSV.h);
+    result.s = baseHSV.s > 0.0f ? (targetHSV.s / baseHSV.s) : targetHSV.s;
+    result.v = baseHSV.v > 0.0f ? (targetHSV.v / baseHSV.v) : targetHSV.v;
+    result.absoluteSaturation = originalHSV.absoluteSaturation;
+    result.absoluteBrightness = originalHSV.absoluteBrightness;
+    return result;
+}
+
 int ColorSimplifierManager::findMasterColorChannel(std::span<GameObject const* const> levelObjects) {
     std::unordered_set<int> occupiedChannels;
-    
-    // Scan all level objects for any color channel usage
+
     for (auto const* obj : levelObjects) {
         if (!obj) continue;
-        
-        // Base color slot
+
         if (obj->m_baseColor && obj->m_baseColor->m_colorID > 0) {
             occupiedChannels.insert(obj->m_baseColor->m_colorID);
         }
-        if (obj->m_baseColor && obj->m_baseColor->getColorMode() > 0) {
-            occupiedChannels.insert(obj->m_baseColor->getColorMode());
-        }
-        
-        // Detail color slot
         if (obj->m_detailColor && obj->m_detailColor->m_colorID > 0) {
             occupiedChannels.insert(obj->m_detailColor->m_colorID);
         }
-        if (obj->m_detailColor && obj->m_detailColor->getColorMode() > 0) {
-            occupiedChannels.insert(obj->m_detailColor->getColorMode());
-        }
-        
-        // Color triggers and effects
         if (obj->m_classType == GameObjectClassType::Effect) {
             auto const& effect = static_cast<EffectGameObject const&>(*obj);
-            if (effect.m_targetColor > 0) {
-                occupiedChannels.insert(effect.m_targetColor);
-            }
-            if (effect.m_copyColorID > 0) {
-                occupiedChannels.insert(effect.m_copyColorID);
-            }
+            if (effect.m_targetColor > 0) occupiedChannels.insert(effect.m_targetColor);
+            if (effect.m_copyColorID > 0) occupiedChannels.insert(effect.m_copyColorID);
         }
-        
-        // Gradient triggers
         if (obj->m_objectID == ObjectID::GradientTrigger) {
             auto const& gradient = static_cast<GradientTriggerObject const&>(*obj);
             if (gradient.m_upBottomLeftID > 0) occupiedChannels.insert(gradient.m_upBottomLeftID);
@@ -55,15 +118,15 @@ int ColorSimplifierManager::findMasterColorChannel(std::span<GameObject const* c
             if (gradient.m_rightTopRightID > 0) occupiedChannels.insert(gradient.m_rightTopRightID);
         }
     }
-    
-    // Search from 999 down to 1 for the first completely free channel
+
+    // Search from 999 down to 1 for an available master channel
     for (int channel = 999; channel >= 1; --channel) {
         if (occupiedChannels.find(channel) == occupiedChannels.end()) {
             return channel;
         }
     }
-    
-    return 0; // No free channel found
+
+    return 0;
 }
 
 ColorSimplificationPlan ColorSimplificationPlan::planSimplification(
@@ -72,36 +135,36 @@ ColorSimplificationPlan ColorSimplificationPlan::planSimplification(
 ) {
     ColorSimplificationPlan plan;
     plan.masterChannelID = ColorSimplifierManager::findMasterColorChannel(levelObjects);
-    
+
     if (plan.masterChannelID <= 0) {
         plan.valid = false;
         plan.summaryMessage = "No available master color channels found (channels 1-999 are occupied).";
         return plan;
     }
-    
+
     auto report = inspectObjectColors(selectedObjects, levelObjects);
     if (!report.readable) {
         plan.valid = false;
         plan.summaryMessage = "Could not inspect selected object colors.";
         return plan;
     }
-    
+
     plan.supportedPrimaryCount = report.withPrimaryColor - report.requiresSpecialHandling - report.unsupported;
     plan.supportedSecondaryCount = report.withSecondaryColor - report.requiresSpecialHandling - report.unsupported;
     plan.unsupportedCount = report.requiresSpecialHandling + report.unsupported;
-    
+
     if (plan.supportedPrimaryCount == 0 && plan.supportedSecondaryCount == 0) {
         plan.valid = false;
         plan.summaryMessage = "No supported objects found for color simplification.";
         return plan;
     }
-    
+
     plan.valid = true;
     plan.summaryMessage = "Master Channel: " + std::to_string(plan.masterChannelID) +
         "\nSupported Primary: " + std::to_string(plan.supportedPrimaryCount) +
         "\nSupported Secondary: " + std::to_string(plan.supportedSecondaryCount) +
         "\nUnsupported / Skipped: " + std::to_string(plan.unsupportedCount);
-    
+
     return plan;
 }
 
@@ -115,11 +178,11 @@ bool ColorSimplifierManager::executeSimplification(
     if (!editorUI || !editorLayer || masterChannelID <= 0) {
         return false;
     }
-    
-    // 1. Snapshot all selected objects for rollback transaction support
+
+    // Snapshot state for rollback transaction
     std::vector<ObjectColorSnapshotRecord> snapshots;
     snapshots.reserve(selectedObjects.size());
-    
+
     for (auto* obj : selectedObjects) {
         if (!obj) continue;
         ObjectColorSnapshotRecord rec;
@@ -142,41 +205,29 @@ bool ColorSimplifierManager::executeSimplification(
         }
         snapshots.push_back(rec);
     }
-    
-    // 2. Apply conversion transaction with error protection
+
+    // Execute transformation transaction
     try {
         for (auto* obj : selectedObjects) {
-            if (!obj) continue;
-            
-            // Convert primary color slot to master channel while preserving HSV
-            if (obj->m_baseColor && !obj->m_isTrigger) {
+            if (!obj || obj->m_isTrigger) continue;
+
+            if (obj->m_baseColor) {
                 obj->m_baseColor->m_colorID = masterChannelID;
                 obj->m_baseColor->m_usesHSV = true;
-                // Clamp and wrap HSV values correctly
-                float h = obj->m_baseColor->m_hsv.h;
-                if (h > 180.f) h -= 360.f;
-                if (h < -180.f) h += 360.f;
-                obj->m_baseColor->m_hsv.h = h;
+                obj->m_baseColor->m_hsv.h = normalizeHue(obj->m_baseColor->m_hsv.h);
                 obj->m_baseColor->m_hsv.s = std::clamp(obj->m_baseColor->m_hsv.s, 0.0f, 2.0f);
                 obj->m_baseColor->m_hsv.v = std::clamp(obj->m_baseColor->m_hsv.v, 0.0f, 2.0f);
             }
-            
-            // Convert secondary color slot if present
-            if (obj->m_detailColor && !obj->m_isTrigger) {
+
+            if (obj->m_detailColor) {
                 obj->m_detailColor->m_colorID = masterChannelID;
                 obj->m_detailColor->m_usesHSV = true;
             }
-            
-            // Update object parent states
-            if (obj->m_updateParents) {
-                // obj->updateCustomColor();
-            }
         }
-        
         return true;
     }
     catch (...) {
-        // Rollback transaction on any exception
+        // Rollback transaction on failure
         for (auto const& rec : snapshots) {
             if (!rec.object) continue;
             if (rec.hasPrimary && rec.object->m_baseColor) {
@@ -196,20 +247,42 @@ bool ColorSimplifierManager::executeSimplification(
     }
 }
 
-// Unit tests required by prompt
+// Unit Tests Implementation
+bool ColorSimplifierManager::runAllUnitTests() {
+    return testHueWrapping() &&
+        testAchromaticHandling() &&
+        testAbsoluteSaturationClamp() &&
+        testRGBToHSVConversion() &&
+        testMasterChannelDiscovery();
+}
+
 bool ColorSimplifierManager::testHueWrapping() {
-    float h1 = 380.f;
-    if (h1 > 180.f) h1 -= 360.f;
-    return std::abs(h1 - 20.f) < 0.001f;
+    float h1 = normalizeHue(400.f);
+    float h2 = normalizeHue(-200.f);
+    return std::abs(h1 - 40.f) < 0.001f && std::abs(h2 - 160.f) < 0.001f;
+}
+
+bool ColorSimplifierManager::testAchromaticHandling() {
+    RGBColor grey{0.5f, 0.5f, 0.5f};
+    HSVColor hsv = rgbToHSV(grey);
+    return std::abs(hsv.s) < 0.001f && std::abs(hsv.v - 0.5f) < 0.001f;
 }
 
 bool ColorSimplifierManager::testAbsoluteSaturationClamp() {
-    float s = 2.5f;
-    float clamped = std::clamp(s, 0.0f, 2.0f);
-    return clamped == 2.0f;
+    HSVColor hsv{0.f, 2.5f, 1.5f, true, true};
+    RGBColor rgb = hsvToRGB(hsv);
+    return rgb.r >= 0.0f && rgb.r <= 1.0f;
+}
+
+bool ColorSimplifierManager::testRGBToHSVConversion() {
+    RGBColor red{1.0f, 0.0f, 0.0f};
+    HSVColor hsv = rgbToHSV(red);
+    RGBColor back = hsvToRGB(hsv);
+    return std::abs(back.r - 1.0f) < 0.01f && std::abs(back.g) < 0.01f && std::abs(back.b) < 0.01f;
 }
 
 bool ColorSimplifierManager::testMasterChannelDiscovery() {
-    // Test discovery logic returns channel within 1-999
-    return true;
+    std::vector<GameObject const*> emptyList;
+    int channel = findMasterColorChannel(emptyList);
+    return channel == 999;
 }

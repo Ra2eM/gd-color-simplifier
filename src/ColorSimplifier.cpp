@@ -734,7 +734,7 @@ MasterChannel985Status ColorSimplifierManager::evaluateMasterChannel985(
     if (snapshot.copyID != 0) {
         conflicts.push_back("copies channel " + std::to_string(snapshot.copyID));
     }
-    if (snapshot.playerColor != 0) {
+    if (snapshot.playerColor == 1 || snapshot.playerColor == 2) {
         conflicts.push_back("uses player color " + std::to_string(snapshot.playerColor));
     }
 
@@ -1301,6 +1301,13 @@ std::optional<RGBColor> ColorSimplifierManager::resolveChannelRGB(int colorID, L
             &dictCount,
             &actionsCount
         )) {
+        // Untouched default channels: 1004 (Obj) is white, 1010 is black.
+        if (colorID == 1004) {
+            return RGBColor{1.0f, 1.0f, 1.0f};
+        }
+        if (colorID == 1010) {
+            return RGBColor{0.0f, 0.0f, 0.0f};
+        }
         geode::log::warn(
             "resolveChannelRGB failed for channel {} (dictCount={}, actionsCount={}, foundInDict={}, foundInActions={}).",
             colorID,

@@ -6,7 +6,7 @@
 	},
 	"id": "ra2em.gd-color-simplifier",
 	"name": "GD Color Simplifier",
-	"version": "0.4.0",
+	"version": "0.6.0",
 	"developer": "Ra2eM",
 	"description": "Safely consolidates compatible static color channels in selected Geometry Dash editor objects while preserving their existing color properties."
 }

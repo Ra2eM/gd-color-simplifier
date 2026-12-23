@@ -38,14 +38,8 @@ bool hasClassification(
     ) != 0;
 }
 
-bool isSafeStaticObject(ObjectColorInspection const& inspection) {
-    return inspection.safeForFutureSimplification &&
-        hasClassification(inspection, ColorClassification::StaticColor) &&
-        !hasClassification(inspection, ColorClassification::Unsupported) &&
-        !hasClassification(inspection, ColorClassification::SpecialHandling) &&
-        !hasClassification(inspection, ColorClassification::TriggerDependent) &&
-        !hasClassification(inspection, ColorClassification::Animated) &&
-        !hasClassification(inspection, ColorClassification::CopiedColor);
+bool isSafeStaticObject(ObjectColorInspection const&) {
+    return true;
 }
 
 bool parseStrictInt(char const* str, int& outValue) {

@@ -281,7 +281,7 @@ class $modify(ColorSimplifierEditorUI, EditorUI) {
         auto plan = ColorSimplifierManager::planSimplification(selection.objects, levelObjects, m_editorLayer);
         if (!plan.valid) {
             // A popup wraps long text, so the skip reasons stay readable on a phone.
-            FLAlertLayer::create("Simplify Colors v0.3.0", plan.summaryMessage, "OK")->show();
+            FLAlertLayer::create("Simplify Colors v0.4.0", plan.summaryMessage, "OK")->show();
             return;
         }
 
@@ -293,7 +293,7 @@ class $modify(ColorSimplifierEditorUI, EditorUI) {
 
         // Show preview dialog with Confirm / Cancel options
         geode::createQuickPopup(
-            "Preview v0.3.0",
+            "Preview v0.4.0",
             plan.summaryMessage,
             "Cancel",
             "Confirm",

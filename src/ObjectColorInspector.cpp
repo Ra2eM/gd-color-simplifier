@@ -655,9 +655,6 @@ ObjectColorInspectionReport inspectObjectColors(
             addSpecialReason(inspection, "Uses opacity groups requiring special handling.");
         }
 
-        if (inspection.customColorType != 0 || inspection.customSpriteColor) {
-            addSpecialReason(inspection, "Uses a custom sprite color configuration.");
-        }
         if (object->m_baseOrDetailBlending) {
             addSpecialReason(inspection, "Uses base/detail color blending.");
         }
